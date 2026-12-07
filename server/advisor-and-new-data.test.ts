@@ -257,12 +257,12 @@ test('turns another agent started stay out of the turn-time stats but count as a
   const d = {
     toolCalls: [], toolResults: new Map(), taskSpawns: [], sessionsMeta: new Map(), searchCorpus: new Map(),
     limitHits: [], rateLimitSnaps: [], lineChanges: [], prLinks: [], thinking: [],
-    turns: [turn(1, 60_000, 'human'), turn(2, 80_000), turn(3, 5_000, 'peer'), turn(4, 7_000, 'peer')],
+    turns: [turn(1, 60_000, 'human'), turn(2, 80_000), turn(3, 5_000, 'peer'), turn(4, 7_000, 'peer'), turn(5, 100_000, 'human')],
   } as unknown as Parameters<typeof buildTurnLatency>[0];
   const out = buildTurnLatency(d, 7, now);
-  assert.equal(out.turns, 2);
-  assert.equal(out.medianMs, 70_000);
-  assert.equal(out.activeMs, 152_000);
+  assert.equal(out.turns, 3);
+  assert.equal(out.medianMs, 80_000);
+  assert.equal(out.activeMs, 252_000);
   assert.equal(out.origins.find((o) => o.key === 'peer')?.turns, 2);
-  assert.equal(out.histogram.reduce((s, h) => s + h.total, 0), 2);
+  assert.equal(out.histogram.reduce((s, h) => s + h.total, 0), 3);
 });
