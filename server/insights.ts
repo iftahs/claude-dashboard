@@ -10,6 +10,7 @@
  */
 
 import type { InsightsData, SessionMetaRecord, ToolCallRecord, ToolResultRecord } from './insights-scan.ts';
+import type { ThinkingRow, TurnOrigin, TurnRow } from './scan-pass.ts';
 import { sourceMatches, type SourceFilter } from './aggregate.ts';
 import { estimateCost } from './pricing.ts';
 import { GUARDIAN_DENY_TOOL } from './scan-pass-codex.ts';
@@ -51,6 +52,7 @@ export function scopeInsights(d: InsightsData, source: SourceFilter): InsightsDa
     lineChanges: d.lineChanges.filter((r) => sourceMatches(r.source, source)),
     prLinks: d.prLinks.filter((r) => sourceMatches(r.source, source)),
     turns: d.turns.filter((r) => sourceMatches(r.source, source)),
+    thinking: d.thinking.filter((r) => sourceMatches(r.source, source)),
   };
 }
 
@@ -612,6 +614,132 @@ export function buildRejections(d: InsightsData, days: number, now = Date.now())
 }
 
 // ---------------------------------------------------------------------------
+// buildPermissions — who decided each tool call
+// ---------------------------------------------------------------------------
+
+export interface PermissionStats {
+  /** Calls with a recorded decision (the denominator). */
+  decided: number;
+  /** Calls whose log carries no decision — never counted as a zero. */
+  unrecorded: number;
+  byHow: { key: string; accepts: number; rejects: number }[];
+  askedByTool: { name: string; asked: number; calls: number }[];
+}
+
+function permissionsFor(d: InsightsData, from: number, platform: InsightPlatform): PermissionStats {
+  const how = new Map<string, { accepts: number; rejects: number }>();
+  const add = (key: string, rejected: boolean, n = 1) => {
+    const e = how.get(key) ?? { accepts: 0, rejects: 0 };
+    if (rejected) e.rejects += n;
+    else e.accepts += n;
+    how.set(key, e);
+  };
+  const tools = new Map<string, { asked: number; calls: number }>();
+  const tool = (name: string) => {
+    let e = tools.get(name);
+    if (!e) tools.set(name, (e = { asked: 0, calls: 0 }));
+    return e;
+  };
+  let decided = 0;
+  let unrecorded = 0;
+
+  if (platform === 'claude') {
+    for (const tc of d.toolCalls) {
+      if (tc.ts < from || platformOf(tc.source) !== 'claude') continue;
+      const e = tool(tc.name);
+      e.calls++;
+      const perm = d.toolResults.get(tc.id)?.perm;
+      if (!perm) {
+        unrecorded++;
+        continue;
+      }
+      decided++;
+      const key = perm.source === 'user_temporary' || perm.source === 'user_permanent' ? 'user'
+        : perm.source === 'hook' ? 'hook'
+        : perm.reason === 'classifier' || perm.reason === 'mode' || perm.reason === 'rule' ? perm.reason
+        : 'other';
+      add(key, perm.decision === 'reject');
+      if (key === 'user') e.asked++;
+    }
+  } else {
+    let reviews = 0;
+    for (const t of d.taskSpawns) {
+      if (t.ts >= from && t.source === 'codex' && t.subagentType === GUARDIAN_REVIEW_TYPE) reviews++;
+    }
+    let denials = 0;
+    let userDeclines = 0;
+    let plainCalls = 0;
+    for (const tc of d.toolCalls) {
+      if (tc.ts < from || platformOf(tc.source) !== 'codex') continue;
+      const rejected = outcomeOf(d.toolResults.get(tc.id)) === 'rejected';
+      if (tc.name === GUARDIAN_DENY_TOOL) {
+        if (rejected) denials++;
+        continue;
+      }
+      plainCalls++;
+      const e = tool(tc.name);
+      e.calls++;
+      if (rejected) {
+        userDeclines++;
+        e.asked++;
+      }
+    }
+    if (reviews) add('guardian', false, Math.max(0, reviews - denials));
+    if (denials) add('guardian', true, Math.min(denials, reviews));
+    if (userDeclines) add('user', true, userDeclines);
+    decided = reviews + userDeclines;
+    unrecorded = Math.max(0, plainCalls - decided);
+  }
+
+  return {
+    decided, unrecorded,
+    byHow: [...how.entries()]
+      .map(([key, v]) => ({ key, ...v }))
+      .sort((a, b) => b.accepts + b.rejects - (a.accepts + a.rejects)),
+    askedByTool: [...tools.entries()]
+      .filter(([, v]) => v.asked > 0)
+      .map(([name, v]) => ({ name, ...v }))
+      .sort((a, b) => b.asked - a.asked),
+  };
+}
+
+function combinePermissions(a: PermissionStats, b: PermissionStats): PermissionStats {
+  const how = new Map<string, { accepts: number; rejects: number }>();
+  for (const h of [...a.byHow, ...b.byHow]) {
+    const e = how.get(h.key) ?? { accepts: 0, rejects: 0 };
+    e.accepts += h.accepts;
+    e.rejects += h.rejects;
+    how.set(h.key, e);
+  }
+  const asked = new Map<string, { asked: number; calls: number }>();
+  for (const t of [...a.askedByTool, ...b.askedByTool]) {
+    const e = asked.get(t.name) ?? { asked: 0, calls: 0 };
+    e.asked += t.asked;
+    e.calls += t.calls;
+    asked.set(t.name, e);
+  }
+  return {
+    decided: a.decided + b.decided,
+    unrecorded: a.unrecorded + b.unrecorded,
+    byHow: [...how.entries()]
+      .map(([key, v]) => ({ key, ...v }))
+      .sort((x, y) => y.accepts + y.rejects - (x.accepts + x.rejects)),
+    askedByTool: [...asked.entries()].map(([name, v]) => ({ name, ...v })).sort((x, y) => y.asked - x.asked),
+  };
+}
+
+export function buildPermissions(d: InsightsData, days: number, now = Date.now()) {
+  const from = cutoff(days, now);
+  const claude = permissionsFor(d, from, 'claude');
+  const codex = permissionsFor(d, from, 'codex');
+  const empty = (p: PermissionStats) => p.decided + p.unrecorded === 0;
+  return {
+    ...combinePermissions(claude, codex),
+    byPlatform: { claude: empty(claude) ? null : claude, codex: empty(codex) ? null : codex },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // buildSubagentStats
 // ---------------------------------------------------------------------------
 
@@ -834,6 +962,31 @@ function bucketIndex(ms: number): number {
   return i === -1 ? LATENCY_BUCKETS.length - 1 : i;
 }
 
+export interface ThinkingStats { responses: number; medianMs: number; p90Ms: number; totalMs: number }
+export interface OriginStats { key: TurnOrigin | 'unknown'; turns: number; medianMs: number | null }
+
+function thinkingStats(rows: ThinkingRow[], from: number): ThinkingStats | null {
+  const ms = rows.filter((r) => r.ts >= from && r.ms > 0).map((r) => r.ms).sort((a, b) => a - b);
+  if (!ms.length) return null;
+  return {
+    responses: ms.length, medianMs: percentile(ms, 0.5)!, p90Ms: percentile(ms, 0.9)!,
+    totalMs: ms.reduce((s, x) => s + x, 0),
+  };
+}
+
+function originStats(turns: TurnRow[]): OriginStats[] {
+  const by = new Map<OriginStats['key'], number[]>();
+  for (const r of turns) {
+    const k = r.origin ?? 'unknown';
+    const list = by.get(k);
+    if (list) list.push(r.durationMs);
+    else by.set(k, [r.durationMs]);
+  }
+  return [...by.entries()]
+    .map(([key, ms]) => ({ key, turns: ms.length, medianMs: percentile(ms.sort((a, b) => a - b), 0.5) }))
+    .sort((a, b) => b.turns - a.turns);
+}
+
 /** Claude turns are derived (prompt → last reply, capped at 6h); Codex turns are task_complete's own duration. Histogram keeps platforms apart so Both can stack, not blend. */
 export function buildTurnLatency(d: InsightsData, days: number, now = Date.now()) {
   const from = cutoff(days, now);
@@ -843,9 +996,11 @@ export function buildTurnLatency(d: InsightsData, days: number, now = Date.now()
     codex: { dur: [], ttft: [] },
   };
   const histogram = LATENCY_BUCKETS.map((b) => ({ label: b.label, upToMs: b.upToMs, claude: 0, codex: 0, total: 0 }));
+  const kept: TurnRow[] = [];
 
   for (const r of d.turns) {
     if (r.ts < from || !(r.durationMs >= 0)) continue;
+    kept.push(r);
     const p = platformOf(r.source);
     all.dur.push(r.durationMs);
     per[p].dur.push(r.durationMs);
@@ -858,12 +1013,18 @@ export function buildTurnLatency(d: InsightsData, days: number, now = Date.now()
     h.total++;
   }
 
+  const extras = (p: InsightPlatform | null) => ({
+    thinking: thinkingStats(p ? d.thinking.filter((r) => platformOf(r.source) === p) : d.thinking, from),
+    origins: originStats(p ? kept.filter((r) => platformOf(r.source) === p) : kept),
+  });
+
   return {
     ...latencyStats(all.dur, all.ttft),
+    ...extras(null),
     histogram,
     byPlatform: {
-      claude: per.claude.dur.length ? latencyStats(per.claude.dur, per.claude.ttft) : null,
-      codex: per.codex.dur.length ? latencyStats(per.codex.dur, per.codex.ttft) : null,
+      claude: per.claude.dur.length ? { ...latencyStats(per.claude.dur, per.claude.ttft), ...extras('claude') } : null,
+      codex: per.codex.dur.length ? { ...latencyStats(per.codex.dur, per.codex.ttft), ...extras('codex') } : null,
     },
   };
 }

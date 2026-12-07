@@ -20,7 +20,7 @@
  * These are corrections, not regressions.
  */
 import type { UsageSource } from './scan.ts';
-import type { LimitHitRow, LineChangeRow, PrLinkRow, RateLimitSnapRow, TurnRow } from './scan-pass.ts';
+import type { LimitHitRow, LineChangeRow, PrLinkRow, RateLimitSnapRow, ThinkingRow, ToolResultRow, TurnRow } from './scan-pass.ts';
 
 export interface ToolCallRecord {
   ts: number;
@@ -40,6 +40,7 @@ export interface ToolResultRecord {
   is_error: boolean;
   rejected: boolean;
   errorText: string; // first 200 chars when is_error
+  perm?: ToolResultRow['perm'];
 }
 
 export interface TaskSpawnRecord {
@@ -92,6 +93,11 @@ export interface SessionMetaRecord {
   /** Sum of recorded turn durations — active time, unlike lastTs − firstTs. */
   activeMs: number;
   prUrls: string[];
+  /** The CLI's own cost and timing totals (`cost-state` records, Claude Code only). */
+  cli?: {
+    costUSD: number; apiMs: number; apiMsNoRetry: number; toolMs: number; wallMs: number;
+    thinkingTokens: number; unknownModelCost: boolean; byModel: Record<string, number>;
+  };
   source: UsageSource; // 'code' = Claude Code CLI, 'cowork' = desktop local-agent mode, 'codex' = OpenAI Codex rollout
 }
 
@@ -107,6 +113,7 @@ export interface InsightsData {
   lineChanges: LineChangeRow[];
   prLinks: PrLinkRow[];
   turns: TurnRow[];
+  thinking: ThinkingRow[];
 }
 
 export { getInsights, dataFingerprint as insightsFingerprint } from './data.ts';

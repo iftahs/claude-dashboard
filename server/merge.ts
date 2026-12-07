@@ -20,8 +20,8 @@ import { estimateCost } from './pricing.ts';
 import { normalizeProjectPath } from './project-path.ts';
 import type { UsageEvent, UsageSource } from './scan.ts';
 import type {
-  CorpusRow, FileRows, LimitHitRow, LineChangeRow, PrLinkRow, RateLimitSnapRow, SessionPartialRow,
-  TaskSpawnRow, ToolCallRow, TurnRow, UsageRow,
+  CorpusRow, CostStateRow, FileRows, LimitHitRow, LineChangeRow, PrLinkRow, RateLimitSnapRow, SessionPartialRow,
+  TaskSpawnRow, ThinkingRow, ToolCallRow, TurnRow, UsageRow,
 } from './scan-pass.ts';
 import type {
   InsightsData, SessionMetaRecord, TaskSpawnRecord, ToolCallRecord, ToolResultRecord,
@@ -116,6 +116,7 @@ function toEvent(r: UsageRow, projectPathOf: ProjectPathResolver): UsageEvent {
     source: r.source,
     effort: r.effort ?? '',
     reasoningTokens: r.reasoningTokens ?? null,
+    ...(r.advisor ? { advisor: true as const } : {}),
   };
 }
 
@@ -166,6 +167,27 @@ function dedupUsage(rows: UsageRow[]): UsageRow[] {
 }
 
 const byTs = (a: { ts: number }, b: { ts: number }) => a.ts - b.ts;
+
+/** Keep-max per response key; the longest recorded thinking time wins. */
+function dedupThinking(rows: ThinkingRow[]): ThinkingRow[] {
+  const best = new Map<string, ThinkingRow>();
+  for (const r of rows) {
+    const prev = best.get(r.key);
+    if (!prev || r.ms > prev.ms) best.set(r.key, r);
+  }
+  return [...best.values()];
+}
+
+/** Cost-state records are cumulative per (session, startTime): the largest wins. */
+function dedupCostStates(rows: CostStateRow[]): CostStateRow[] {
+  const best = new Map<string, CostStateRow>();
+  for (const r of rows) {
+    const k = `${r.sessionId}|${r.startTime ?? ''}`;
+    const prev = best.get(k);
+    if (!prev || r.costUSD > prev.costUSD) best.set(k, r);
+  }
+  return [...best.values()];
+}
 
 function sessionCost(r: UsageRow): number {
   return estimateCost(r.model, {
@@ -238,6 +260,8 @@ interface MergeParts {
   turnRows: TurnRow[];
   /** Dispatch orchestrator copies, ranked after every other file's so a worker keeps its turns. */
   relayedTurnRows: TurnRow[];
+  costStateRows: CostStateRow[];
+  thinkingRows: ThinkingRow[];
   customTitle: Map<string, string>;
   aiTitle: Map<string, string>;
   toolResults: Map<string, ToolResultRecord>;
@@ -249,6 +273,7 @@ function collect(files: FileRows[]): MergeParts {
   const p: MergeParts = {
     allUsage: [], insightUsage: [], toolCallRows: [], taskSpawnRows: [], sessionPartials: [], corpusRows: [],
     limitHitRows: [], rateLimitRows: [], lineChangeRows: [], prLinkRows: [], turnRows: [], relayedTurnRows: [],
+    costStateRows: [], thinkingRows: [],
     // Titles carry no timestamp: a later record (file order, then line order) wins; a custom rename beats the generated ai-title.
     customTitle: new Map(), aiTitle: new Map(),
     toolResults: new Map(), resultBySession: new Map(), nonErrorResultIds: new Set(),
@@ -262,6 +287,8 @@ function collect(files: FileRows[]): MergeParts {
     // Limit hits and rate-limit snapshots are cheap and matter for every file.
     if (f.limitHits) p.limitHitRows.push(...f.limitHits);
     if (f.rateLimitSnaps) p.rateLimitRows.push(...f.rateLimitSnaps);
+    if (f.costStates) p.costStateRows.push(...f.costStates);
+    if (f.thinking) p.thinkingRows.push(...f.thinking);
     // An oversized file still lists its session (assistant-line partial) and names it.
     for (const t of [...(f.titles ?? [])].sort((a, b) => a.seq - b.seq)) {
       (t.kind === 'custom' ? p.customTitle : p.aiTitle).set(t.sessionId, t.title);
@@ -279,8 +306,10 @@ function collect(files: FileRows[]): MergeParts {
     p.corpusRows.push(...f.corpus);
     for (const r of f.toolResults) {
       // Last write wins, matching the original `toolResults.set(...)` per line.
+      const perm = r.perm ?? p.toolResults.get(r.toolId)?.perm;
       p.toolResults.set(r.toolId, {
         id: r.toolId, is_error: r.isError, rejected: r.rejected, errorText: r.errorText,
+        ...(perm ? { perm } : {}),
       });
       if (r.agentIdFromResult) p.resultBySession.set(`${r.toolId}|${r.sessionId}`, r.agentIdFromResult);
       // A rejected call never ran: a declined Codex `git commit` is not a commit.
@@ -367,6 +396,8 @@ export function reduceArchive(files: FileRows[]): ReducedArchive {
   p.prLinkRows = firstBy(p.prLinkRows, (r) => r.url);
   p.turnRows = firstBy(p.turnRows, (r) => r.key);
   p.relayedTurnRows = firstBy(p.relayedTurnRows, (r) => r.key);
+  p.costStateRows = dedupCostStates(p.costStateRows);
+  p.thinkingRows = dedupThinking(p.thinkingRows);
 
   return {
     parts: p, usage, usageIndex, usageByTs, pathKeys: [...pathKeys.values()], resolved: null,
@@ -387,9 +418,14 @@ function append(p: MergeParts, tail: MergeParts): void {
   p.prLinkRows = p.prLinkRows.concat(tail.prLinkRows);
   p.turnRows = p.turnRows.concat(tail.turnRows);
   p.relayedTurnRows = p.relayedTurnRows.concat(tail.relayedTurnRows);
+  p.costStateRows = p.costStateRows.concat(tail.costStateRows);
+  p.thinkingRows = p.thinkingRows.concat(tail.thinkingRows);
   for (const [k, v] of tail.customTitle) p.customTitle.set(k, v);
   for (const [k, v] of tail.aiTitle) p.aiTitle.set(k, v);
-  for (const [k, v] of tail.toolResults) p.toolResults.set(k, v);
+  for (const [k, v] of tail.toolResults) {
+    const perm = v.perm ?? p.toolResults.get(k)?.perm;
+    p.toolResults.set(k, perm && !v.perm ? { ...v, perm } : v);
+  }
   for (const [k, v] of tail.resultBySession) p.resultBySession.set(k, v);
   for (const id of tail.nonErrorResultIds) p.nonErrorResultIds.add(id);
 }
@@ -602,6 +638,24 @@ export function mergeRows(files: FileRows[], sessionMetas: any[], archive: Reduc
     const sm = sessionsMeta.get(r.sessionId);
     if (sm) sm.prUrls.push(r.url);
   }
+  const thinking = dedupThinking(parts.thinkingRows).sort(byTs);
+  for (const r of dedupCostStates(parts.costStateRows)) {
+    const sm = sessionsMeta.get(r.sessionId);
+    if (!sm) continue;
+    const cli = (sm.cli ??= {
+      costUSD: 0, apiMs: 0, apiMsNoRetry: 0, toolMs: 0, wallMs: 0, thinkingTokens: 0, unknownModelCost: false, byModel: {},
+    });
+    cli.costUSD += r.costUSD;
+    cli.apiMs += r.apiMs;
+    cli.apiMsNoRetry += r.apiMsNoRetry;
+    cli.toolMs += r.toolMs;
+    cli.wallMs += r.wallMs;
+    cli.unknownModelCost ||= r.unknownModelCost;
+    for (const [m, u] of Object.entries(r.models)) {
+      cli.thinkingTokens += u.thinkingTokens;
+      cli.byModel[m] = (cli.byModel[m] ?? 0) + u.costUSD;
+    }
+  }
   for (const [sessionId, sm] of sessionsMeta) {
     const title = customTitle.get(sessionId) ?? aiTitle.get(sessionId);
     if (title) sm.title = title;
@@ -622,7 +676,7 @@ export function mergeRows(files: FileRows[], sessionMetas: any[], archive: Reduc
     events,
     insights: {
       toolCalls, toolResults, taskSpawns, sessionsMeta, searchCorpus,
-      limitHits, rateLimitSnaps, lineChanges, prLinks, turns,
+      limitHits, rateLimitSnaps, lineChanges, prLinks, turns, thinking,
     },
   };
 }

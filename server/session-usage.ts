@@ -19,7 +19,8 @@ export interface SessionUsageModel {
 }
 
 export interface SessionContributor {
-  kind: 'subagent' | 'skill' | 'mcp' | 'plugin';
+  kind: 'subagent' | 'skill' | 'mcp' | 'plugin' | 'advisor';
+  /** For an advisor: the advisor model. */
   name: string;
   /** Share of the session's cost (Codex: effective tokens), 0..1. */
   share: number;
@@ -45,6 +46,8 @@ export interface SessionUsageData {
   partial: boolean;
   models: SessionUsageModel[];
   contributors: SessionContributor[];
+  /** The CLI's own cost and timing totals for the session, when it logged them. */
+  cli: { costUSD: number; apiMs: number; toolMs: number; wallMs: number; thinkingTokens: number; unknownModelCost: boolean } | null;
 }
 
 const PER_KIND = 8;
@@ -74,9 +77,11 @@ export function buildSessionUsage(
   let cacheWrite = 0;
   for (const e of mine) {
     webSearches += e.webSearchRequests ?? 0;
-    input += e.inputTokens;
-    cacheRead += e.cacheReadTokens;
-    cacheWrite += e.cacheCreateTokens;
+    if (!e.advisor) { // advisor calls re-read the conversation uncached and would sink the rate
+      input += e.inputTokens;
+      cacheRead += e.cacheReadTokens;
+      cacheWrite += e.cacheCreateTokens;
+    }
     if (e.model === '<synthetic>') continue;
     let m = byModel.get(e.model);
     if (!m) {
@@ -99,11 +104,13 @@ export function buildSessionUsage(
 
   const weightBy = weightOf(mine);
   const weights = new Map(TAGS.map(([kind]) => [kind, new Map<string, number>()]));
+  const advisorWeights = new Map<string, number>();
   let totalWeight = 0;
   for (const e of mine) {
     const weight = eventWeight(e, weightBy);
     if (weight <= 0) continue;
     totalWeight += weight;
+    if (e.advisor) advisorWeights.set(e.model, (advisorWeights.get(e.model) ?? 0) + weight);
     for (const [kind, field] of TAGS) {
       const name = e[field];
       if (!name) continue;
@@ -120,6 +127,7 @@ export function buildSessionUsage(
         .slice(0, PER_KIND);
       contributors.push(...top);
     }
+    for (const [name, weight] of advisorWeights) contributors.push({ kind: 'advisor', name, share: weight / totalWeight });
     contributors.sort((a, b) => b.share - a.share);
   }
 
@@ -140,5 +148,11 @@ export function buildSessionUsage(
     partial: sm.partial === true,
     models,
     contributors,
+    cli: sm.cli
+      ? {
+        costUSD: sm.cli.costUSD, apiMs: sm.cli.apiMs, toolMs: sm.cli.toolMs, wallMs: sm.cli.wallMs,
+        thinkingTokens: sm.cli.thinkingTokens, unknownModelCost: sm.cli.unknownModelCost,
+      }
+      : null,
   };
 }

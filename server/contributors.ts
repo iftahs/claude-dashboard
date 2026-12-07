@@ -17,6 +17,7 @@
 
 import type { UsageEvent } from './scan.ts';
 import { estimateCost } from './pricing.ts';
+import { ADVISOR_COUNTS_TOWARD_LIMITS } from './aggregate.ts';
 
 const DAY_MS = 24 * 3600_000;
 const WEEK_MS = 7 * DAY_MS;
@@ -56,7 +57,7 @@ export interface ContributorsData {
 }
 
 type Platform = 'claude' | 'codex';
-type BehaviourKey = 'subagent_heavy' | 'long_context' | 'high_parallel' | 'cron';
+type BehaviourKey = 'subagent_heavy' | 'long_context' | 'high_parallel' | 'cron' | 'advisor';
 
 /** Codex-only input gets Codex copy; anything with Claude usage keeps the CLI's. */
 function platformOf(events: UsageEvent[]): Platform {
@@ -79,12 +80,14 @@ const COPY: Record<Platform, Record<BehaviourKey, { headline: (p: number) => str
     long_context: { headline: (p) => `${p}% of your usage was at >150k context`, body: 'Longer sessions are more expensive even when cached. /compact mid-task, /clear when switching to new tasks.' },
     high_parallel: { headline: (p) => `${p}% of your usage was while 4+ sessions ran in parallel`, body: "All sessions share one limit. If you don't need them all at once, queueing uses it more evenly." },
     cron: { headline: (p) => `${p}% of your usage came from sessions active for 8+ hours`, body: 'These are often background/loop sessions. Continuous usage can add up quickly so make sure it is intentional.' },
+    advisor: { headline: (p) => `${p}% of your usage came from advisor calls`, body: 'Each call re-reads the conversation on a stronger model, uncached.' },
   },
   codex: {
     subagent_heavy: { headline: (p) => `${p}% of your usage came from threads with Guardian auto-reviews`, body: 'Each auto-review runs its own model requests on top of the turn it checks, and they count against the same plan limit.' },
     long_context: { headline: (p) => `${p}% of your usage was at >150k context`, body: 'Long threads cost more with every turn, even when cached. Start a new thread when you switch to a new task.' },
     high_parallel: { headline: (p) => `${p}% of your usage was while 4+ threads ran in parallel`, body: "All threads share one plan limit. If you don't need them all at once, queueing uses it more evenly." },
     cron: { headline: (p) => `${p}% of your usage came from threads active for 8+ hours`, body: 'Long-running threads keep spending for as long as they work. Continuous usage can add up quickly so make sure it is intentional.' },
+    advisor: { headline: (p) => `${p}% of your usage came from advisor calls`, body: 'Each advisor call re-reads the conversation on a stronger model, uncached.' },
   },
 };
 
@@ -169,6 +172,7 @@ function buildWindow(events: UsageEvent[], platform: Platform, weightBy: Contrib
   let subagentHeavy = 0;
   let highParallel = 0;
   let cron = 0;
+  let advisor = 0;
 
   const byMcp = new Map<string, number>();
   const bySubagent = new Map<string, number>();
@@ -185,7 +189,8 @@ function buildWindow(events: UsageEvent[], platform: Platform, weightBy: Contrib
 
     // Behaviours (independent characteristics — shares can overlap).
     const contextTokens = e.inputTokens + e.cacheReadTokens + e.cacheCreateTokens;
-    if (contextTokens > CTX_THRESHOLD) longCtx += weight;
+    if (e.advisor) advisor += weight;
+    else if (contextTokens > CTX_THRESHOLD) longCtx += weight;
     if (heavyRoot.has(e.rootSessionId)) subagentHeavy += weight;
     if (activeAt(e.ts) >= PARALLEL_MIN) highParallel += weight;
     const s = sess.get(e.sessionId);
@@ -211,6 +216,7 @@ function buildWindow(events: UsageEvent[], platform: Platform, weightBy: Contrib
     behaviour('long_context', longCtx),
     behaviour('high_parallel', highParallel),
     behaviour('cron', cron),
+    ...(platform === 'claude' ? [behaviour('advisor', advisor)] : []),
   ];
   const topMcp = toRows(byMcp, totalWeight)[0];
   if (topMcp && topMcp.pct >= SHOW_PCT) {
@@ -232,7 +238,7 @@ function buildWindow(events: UsageEvent[], platform: Platform, weightBy: Contrib
 
   return {
     totalCost,
-    requestCount: events.length,
+    requestCount: events.filter((e) => !e.advisor).length,
     sessionCount: [...sess.values()].filter((s) => s.topLevel).length,
     behaviors,
     subagents: toRows(bySubagent, totalWeight),
@@ -247,7 +253,10 @@ export function buildContributors(events: UsageEvent[], now: number): Contributo
   const weight = weightOf(events);
   const windowOf = (windowMs: number): ContribWindow => {
     const from = now - windowMs;
-    return buildWindow(events.filter((e) => e.ts >= from && e.ts <= now), platform, weight);
+    return buildWindow(
+      events.filter((e) => e.ts >= from && e.ts <= now && (ADVISOR_COUNTS_TOWARD_LIMITS || !e.advisor)),
+      platform, weight,
+    );
   };
   return { day: windowOf(DAY_MS), week: windowOf(WEEK_MS), weight };
 }

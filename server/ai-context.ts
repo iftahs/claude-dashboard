@@ -456,6 +456,8 @@ const SECTION_PROMPTS: Record<string, string> = {
   complexity: 'Summarize this session-complexity data: which sessions are heaviest (tool calls, tokens, subagents) and what drives complexity.',
   tasks: 'Summarize this tasks & plans overview: completion rate, any blocked tasks, and the plan backlog.',
   plugins: 'Summarize this plugins & MCP inventory: installed plugins, MCP servers and any notable integrations.',
+  permissions: 'Summarize who decided each tool call (classifier, rule, hook, person or guardian): the accept/reject split, which tools prompt a person most, and how many calls had no recorded decision.',
+  'turn-origins': 'Summarize what started the turns (typed by a person, peer, scheduled, task notification, auto-continuation): the mix and any origin with unusually long turns.',
   workflows: 'Summarize these workflow orchestration runs: which run cost the most, subagent counts, success rate, one takeaway.',
 };
 

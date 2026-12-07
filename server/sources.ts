@@ -28,7 +28,7 @@ export function hasCodexEvents(events: readonly { source: UsageSource }[]): bool
 
 /** Count events and find the newest one per surface. Pure: no I/O. */
 export function summarizeSources(
-  events: readonly { source: UsageSource; ts: number }[],
+  events: readonly { source: UsageSource; ts: number; advisor?: true }[],
   dirs: SourceDirs,
 ): SourcesSummary {
   const n: Record<UsageSource, SurfaceCount> = {
@@ -37,6 +37,7 @@ export function summarizeSources(
     codex: { events: 0, lastTs: 0 },
   };
   for (const e of events) {
+    if (e.advisor) continue; // not a request of its own
     // Anything that is not Cowork or Codex is Claude Code, as filterSource() treats it.
     const c = e.source === 'cowork' || e.source === 'codex' ? n[e.source] : n.code;
     c.events++;

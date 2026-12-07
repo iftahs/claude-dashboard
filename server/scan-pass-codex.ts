@@ -370,6 +370,7 @@ export async function parseCodexFileRows(file: ScannedFile): Promise<FileRows> {
   const rateLimitSnaps: RateLimitSnapRow[] = [];
   const lineChanges: LineChangeRow[] = [];
   const turnRows: TurnRow[] = [];
+  const turnOrigins = new Map<string, TurnRow['origin']>(); // turn_id -> origin, from task_started's turn_attribution
   const toolsByTurn = new Map<string, string[]>();
   const gitCommitIds: string[] = [];
   const gitPushIds: string[] = [];
@@ -650,6 +651,8 @@ export async function parseCodexFileRows(file: ScannedFile): Promise<FileRows> {
           case 'task_started': {
             const turnId = str(p.turn_id);
             if (turnId) currentTurnId = turnId;
+            const trigger = str(p.turn_attribution?.turn_trigger);
+            if (turnId && trigger) turnOrigins.set(turnId, trigger === 'composer' ? 'human' : trigger === 'automation_heartbeat_scheduled' ? 'scheduled' : 'other');
             if (UUID_RE.test(turnId)) turns++; // skips 'rollout-N' replay ids
             break;
           }
@@ -701,6 +704,7 @@ export async function parseCodexFileRows(file: ScannedFile): Promise<FileRows> {
                   ts: epochMs(p.started_at) ?? ts - durationMs,
                   sessionId: sessionId(), source, durationMs,
                   ttftMs: numOrNull(p.time_to_first_token_ms),
+                  ...(turnOrigins.has(turnId) ? { origin: turnOrigins.get(turnId) } : {}),
                 });
               }
               if (isUsageLimitError(p.error)) {

@@ -6,6 +6,9 @@ const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 const BLOCK_MS = 5 * HOUR;
 
+/** Advisor-model calls are billed and read the whole conversation uncached; whether they weigh on the 5-hour block and contributor shares. */
+export const ADVISOR_COUNTS_TOWARD_LIMITS = true;
+
 export interface TokenTotals {
   inputTokens: number;
   outputTokens: number;
@@ -148,6 +151,22 @@ export interface SourceSplit {
 function sourceSplit(events: UsageEvent[]): SourceSplit {
   const split: SourceSplit = { code: emptyTotals(), cowork: emptyTotals(), codex: emptyTotals() };
   for (const e of events) add(e.source === 'cowork' ? split.cowork : e.source === 'codex' ? split.codex : split.code, e);
+  return split;
+}
+
+export interface ClaudeSplit {
+  code: TokenTotals;
+  cowork: TokenTotals;
+  /** Advisor-model calls of either surface — a partition with code and cowork. */
+  advisor: TokenTotals;
+}
+
+function claudeSplit(events: UsageEvent[]): ClaudeSplit {
+  const split: ClaudeSplit = { code: emptyTotals(), cowork: emptyTotals(), advisor: emptyTotals() };
+  for (const e of events) {
+    if (e.source === 'codex') continue;
+    add(e.advisor ? split.advisor : e.source === 'cowork' ? split.cowork : split.code, e);
+  }
   return split;
 }
 
@@ -301,7 +320,10 @@ export function buildRecent(events: UsageEvent[], now: number, hours = 5) {
     bySource: sourceSplit(windowEvents),
     // The 5h block is an Anthropic concept (one window per Claude session); a
     // trailing Codex event must never become its anchor under the All filter.
-    activeBlock: computeActiveBlock(events.filter((e) => e.source !== 'codex'), now),
+    activeBlock: computeActiveBlock(
+      events.filter((e) => e.source !== 'codex' && (ADVISOR_COUNTS_TOWARD_LIMITS || !e.advisor)),
+      now,
+    ),
   };
 }
 
@@ -442,7 +464,8 @@ export function buildWeekly(events: UsageEvent[], now: number, days = 7) {
   const prevEvents = events.filter((e) => e.ts >= prevFrom && e.ts < from);
 
   // Cache efficiency per day
-  const dayBuckets = bucketize(windowEvents, from, now, DAY);
+  // Advisor calls re-read the conversation uncached and would sink the rate.
+  const dayBuckets = bucketize(windowEvents.filter((e) => !e.advisor), from, now, DAY);
   const cacheEfficiency = dayBuckets
     .filter((b) => b.totalTokens > 0)
     .map((b) => ({
@@ -462,6 +485,7 @@ export function buildWeekly(events: UsageEvent[], now: number, days = 7) {
     byModel: modelShares(windowEvents),
     bySource: sourceSplit(windowEvents),
     codexSplit: codexSplit(windowEvents),
+    claudeSplit: claudeSplit(windowEvents),
     cacheEfficiency,
     // Earliest event in the filtered history — lets the UI tell "history starts here" from "quiet period". Events arrive sorted.
     firstEventTs: events.length ? events[0].ts : null,
@@ -791,7 +815,7 @@ export function buildEffort(events: UsageEvent[], now: number, days: number): Ef
   };
 
   for (const e of events) {
-    if (e.ts < from || e.ts > now || e.model === '<synthetic>') continue;
+    if (e.ts < from || e.ts > now || e.model === '<synthetic>' || e.advisor) continue;
     const effort = normalizeEffort(e.effort);
     const c = estimateCost(e.model, e);
     bump(overall, effort, e, c);

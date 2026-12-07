@@ -30,8 +30,9 @@ import { scanRoots, type ScanRoot, type UsageSource } from './scan.ts';
  * invalidates every cached blob.
  *   2: Codex rollouts (scan-pass-codex.ts) join the store; `source: 'codex'` rows.
  *   8: usage rows carry cacheWrite1hTokens / webSearchRequests; oversized files emit session partials and titles.
+ *   9: advisor usage rows, cost-state and thinking-time rows, tool-result permission decisions, turn origin.
  */
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 export function cacheDir(): string {
   return process.env.DASHBOARD_CACHE_DIR || join(homedir(), '.claude-dashboard-cache');
@@ -109,7 +110,7 @@ export function slimRows(rows: FileRows): FileRows {
     for (const id of s.gitPushIds) gitIds.add(id);
   }
   const toolResults = (rows.toolResults ?? [])
-    .filter((r) => r.isError || gitIds.has(r.toolId) || r.agentIdFromResult)
+    .filter((r) => r.isError || gitIds.has(r.toolId) || r.agentIdFromResult || r.perm)
     .map((r) => ({
       toolId: r.toolId,
       sessionId: r.sessionId,
@@ -117,6 +118,7 @@ export function slimRows(rows: FileRows): FileRows {
       rejected: r.rejected === true,
       errorText: '',
       agentIdFromResult: r.agentIdFromResult ?? null,
+      ...(r.perm ? { perm: r.perm } : {}),
     }));
 
   return {
@@ -137,6 +139,8 @@ export function slimRows(rows: FileRows): FileRows {
     prLinks: rows.prLinks ?? [],
     turns: rows.turns ?? [],
     titles: rows.titles ?? [],
+    costStates: rows.costStates ?? [],
+    thinking: rows.thinking ?? [],
   };
 }
 

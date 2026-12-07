@@ -47,6 +47,11 @@ export interface SessionRow {
   pr_urls: string[];
   client?: string;
   client_version?: string;
+  /** The CLI's own cost and timing totals, when the session logged them (Claude Code). */
+  cli_cost?: number;
+  api_ms?: number;
+  tool_ms?: number;
+  thinking_tokens?: number;
 }
 
 /** A session the history lists: a main session (not a subagent-only shell) that got an answer. */
@@ -162,6 +167,9 @@ export function buildSessionRows(
       pr_urls: sm.prUrls,
       ...(sm.client ? { client: sm.client } : {}),
       ...(sm.clientVersion ? { client_version: sm.clientVersion } : {}),
+      ...(sm.cli
+        ? { cli_cost: sm.cli.costUSD, api_ms: sm.cli.apiMs, tool_ms: sm.cli.toolMs, thinking_tokens: sm.cli.thinkingTokens }
+        : {}),
     });
   }
 
@@ -229,6 +237,8 @@ export interface SessionSummary {
   /** Claude Code + Cowork. */
   claude: SessionSummaryPart;
   codex: SessionSummaryPart;
+  /** What the CLI reported for the listed sessions that logged it vs the dashboard's estimate for those same sessions; null when none did. */
+  cliCost: { reported: number; estimated: number; sessions: number } | null;
 }
 
 export function median(values: number[]): number | null {
@@ -277,7 +287,17 @@ export function buildSessionSummary(rows: SessionRow[], turns: TurnRow[]): Sessi
     if (!list) { list = []; turnsBySession.set(t.sessionId, list); }
     list.push(t.durationMs);
   }
+  let reported = 0;
+  let estimated = 0;
+  let withCli = 0;
+  for (const r of rows) {
+    if (r.cli_cost === undefined) continue;
+    reported += r.cli_cost;
+    estimated += r.cost;
+    withCli++;
+  }
   return {
+    cliCost: withCli ? { reported, estimated, sessions: withCli } : null,
     total: summarize(rows, turnsBySession),
     claude: summarize(rows.filter((r) => r.source !== 'codex'), turnsBySession),
     codex: summarize(rows.filter((r) => r.source === 'codex'), turnsBySession),

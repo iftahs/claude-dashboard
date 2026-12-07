@@ -11,7 +11,7 @@ import { archiveSummary, forgetArchivedHistory, hash53, primeData } from './data
 import { memoBuilder } from './builder-cache.ts';
 import {
   buildErrors, buildRetries, buildLanguages, buildBranches, buildMcp,
-  buildComplexity, buildYield, buildRejections, buildSubagentStats, buildFileChurn, scopeInsights,
+  buildComplexity, buildYield, buildRejections, buildPermissions, buildSubagentStats, buildFileChurn, scopeInsights,
   buildTurnLatency, buildInsightsSummary, buildToolUsage, knownProjectRoots,
 } from './insights.ts';
 import { buildContributors } from './contributors.ts';
@@ -732,6 +732,21 @@ app.get('/api/insights/rejections', async (req, res) => {
     const source = parseSource(req.query.source);
     const data = memoBuilder('rejections', [days, source], token, () =>
       buildRejections(scopeInsights(insights, source), days, computedAt),
+    );
+    res.json(wrap(data, computedAt));
+  } catch (e) {
+    res.status(500).json({ error: String(e) });
+  }
+});
+
+// Who decided each tool call: the permission classifier, a rule, a hook, a person (Claude), or the guardian (Codex).
+app.get('/api/insights/permissions', async (req, res) => {
+  try {
+    const days = clampDays(req.query.days);
+    const { insights, computedAt, token } = await getInsights();
+    const source = parseSource(req.query.source);
+    const data = memoBuilder('permissions', [days, source], token, () =>
+      buildPermissions(scopeInsights(insights, source), days, computedAt),
     );
     res.json(wrap(data, computedAt));
   } catch (e) {
