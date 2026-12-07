@@ -152,6 +152,8 @@ export interface WeeklyData {
   bySource?: SourceSplit;
   /** Codex usage split by thread kind — the Sources card under the Codex platform. */
   codexSplit?: CodexSplit;
+  /** Claude usage split by surface; advisor-model calls are their own slice, so the three partition the Claude total. */
+  claudeSplit?: ClaudeSplit;
   cacheEfficiency?: { date: string; hitRate: number; cacheReadTokens: number; totalTokens: number }[];
   /** Earliest event in the scoped history (null when there is none). */
   firstEventTs?: number | null;
@@ -161,6 +163,13 @@ export interface ModelsData {
   rangeFrom: number;
   rangeTo: number;
   models: ModelShare[];
+}
+
+/** Mirrors server ClaudeSplit. */
+export interface ClaudeSplit {
+  code: TokenTotals;
+  cowork: TokenTotals;
+  advisor: TokenTotals;
 }
 
 /** Codex usage split into user threads vs guardian auto-reviews (mirrors server CodexSplit). */
@@ -346,6 +355,11 @@ export interface SessionMeta {
   lines_added?: number;
   lines_removed?: number;
   files_modified?: number;
+  /** The Claude Code CLI's own cost and timing totals, present only when the session logged them. */
+  cli_cost?: number;
+  api_ms?: number;
+  tool_ms?: number;
+  thinking_tokens?: number;
 }
 
 export interface LiveLimitInfo {
@@ -511,6 +525,8 @@ export interface SessionSummary {
   /** Claude Code + Cowork. */
   claude: SessionSummaryPart;
   codex: SessionSummaryPart;
+  /** CLI-reported cost vs the dashboard estimate over the same sessions; null when no listed session logged one. */
+  cliCost?: { reported: number; estimated: number; sessions: number } | null;
 }
 
 export interface ProjectData {
@@ -636,9 +652,37 @@ export interface LatencyStats {
   activeMs: number;
 }
 
-export interface InsightsTurns extends LatencyStats {
+export type TurnOrigin = 'human' | 'peer' | 'scheduled' | 'task_notification' | 'auto_continuation' | 'host_synthetic' | 'other';
+
+export interface ThinkingStats { responses: number; medianMs: number; p90Ms: number; totalMs: number }
+export interface OriginStats { key: TurnOrigin | 'unknown'; turns: number; medianMs: number | null }
+
+export interface TurnExtras {
+  /** Model thinking time per response; null when none was recorded. */
+  thinking?: ThinkingStats | null;
+  /** Turns by what started them; `unknown` = the log does not say. The server always sends both fields; optional only so older fixtures compile. */
+  origins?: OriginStats[];
+}
+
+export interface InsightsTurns extends LatencyStats, TurnExtras {
   histogram: { label: string; upToMs: number | null; claude: number; codex: number; total: number }[];
-  byPlatform: Record<InsightPlatform, LatencyStats | null>;
+  byPlatform: Record<InsightPlatform, (LatencyStats & TurnExtras) | null>;
+}
+
+/** GET /api/insights/permissions — who decided each tool call (mirrors server buildPermissions). */
+export interface PermissionStats {
+  /** Calls with a recorded decision — the denominator. */
+  decided: number;
+  /** Calls whose log carries no decision; never a zero. */
+  unrecorded: number;
+  /** Claude: user | hook | classifier | mode | rule | other. Codex: guardian | user. */
+  byHow: { key: string; accepts: number; rejects: number }[];
+  /** `asked` = a person was prompted (Claude) / declined (Codex). */
+  askedByTool: { name: string; asked: number; calls: number }[];
+}
+
+export interface InsightsPermissions extends PermissionStats {
+  byPlatform: Record<InsightPlatform, PermissionStats | null>;
 }
 
 /** /api/insights/summary — the Insights KPI row (mirrors server InsightKpis). */
@@ -1011,6 +1055,8 @@ export interface SessionUsageData {
   models: SessionUsageModel[];
   /** Highest share first. */
   contributors: SessionContributor[];
+  /** The CLI's own totals for the session; null when it logged none. */
+  cli?: { costUSD: number; apiMs: number; toolMs: number; wallMs: number; thinkingTokens: number; unknownModelCost: boolean } | null;
 }
 
 export interface SessionUsageModel {
@@ -1027,7 +1073,7 @@ export interface SessionUsageModel {
 }
 
 export interface SessionContributor {
-  kind: 'subagent' | 'skill' | 'mcp' | 'plugin';
+  kind: 'subagent' | 'skill' | 'mcp' | 'plugin' | 'advisor';
   name: string;
   /** Share of the session's cost (Codex: effective tokens), 0..1. */
   share: number;

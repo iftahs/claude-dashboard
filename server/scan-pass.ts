@@ -23,9 +23,8 @@
  * the row types and a few helpers from here (a benign import cycle: every binding
  * is only touched inside a function, after both modules have evaluated).
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
-import { keepScanFile, scanRoots, type UsageSource } from './scan.ts';
+import { readFile } from 'node:fs/promises';
+import type { UsageSource } from './scan.ts';
 import { parseCodexFileRows } from './scan-pass-codex.ts';
 
 /** Measured optimum on an NVMe SSD: 1→4.28s, 8→3.11s, 16→3.27s, 24→3.74s. */
@@ -69,6 +68,8 @@ export interface UsageRow {
   effort?: string;
   /** Thinking/reasoning share of outputTokens, when the log reports it; null/absent = unknown. */
   reasoningTokens?: number | null;
+  /** Server-side advisor model call made during the request (billed, but in no top-level usage number). */
+  advisor?: true;
 }
 
 export interface ToolCallRow {
@@ -92,6 +93,8 @@ export interface ToolResultRow {
   errorText: string;
   /** Extracted here so merge.ts never has to re-read result bodies. */
   agentIdFromResult: string | null;
+  /** How the permission decision on this call was made (Claude Code 2.1.3xx+). */
+  perm?: { decision: 'accept' | 'reject'; source: string; reason: string; rule?: string };
 }
 
 export interface TaskSpawnRow {
@@ -198,6 +201,41 @@ export interface TurnRow {
   durationMs: number;
   /** Time to first token, when recorded. */
   ttftMs: number | null;
+  origin?: TurnOrigin;
+}
+
+export type TurnOrigin = 'human' | 'peer' | 'scheduled' | 'task_notification' | 'auto_continuation' | 'host_synthetic' | 'other';
+
+const TURN_ORIGINS = new Set<string>(['human', 'peer', 'scheduled', 'task_notification', 'auto_continuation', 'host_synthetic']);
+
+export function normOrigin(v: unknown): TurnOrigin | undefined {
+  if (v == null) return undefined;
+  const s = typeof v === 'string' ? v : typeof v === 'object' ? ((v as any).kind ?? (v as any).type) : undefined;
+  return typeof s === 'string' && TURN_ORIGINS.has(s) ? (s as TurnOrigin) : 'other';
+}
+
+/** The CLI's own running totals for a session (a `cost-state` record; no timestamp). */
+export interface CostStateRow {
+  sessionId: string;
+  source: UsageSource;
+  startTime: number | null;
+  costUSD: number;
+  apiMs: number;
+  apiMsNoRetry: number;
+  toolMs: number;
+  wallMs: number;
+  unknownModelCost: boolean;
+  models: Record<string, { costUSD: number; thinkingTokens: number }>;
+}
+
+/** Model thinking time of one response (assistant `thinkingDurationMs`). */
+export interface ThinkingRow {
+  key: string; // requestId:message.id
+  ts: number;
+  sessionId: string;
+  source: UsageSource;
+  isSidechain: boolean;
+  ms: number;
 }
 
 /** A session title record, in file order (`seq`); these records carry no timestamp. */
@@ -233,6 +271,8 @@ export interface FileRows {
   prLinks?: PrLinkRow[];
   turns?: TurnRow[];
   titles?: TitleRow[];
+  costStates?: CostStateRow[];
+  thinking?: ThinkingRow[];
 }
 
 export interface ScannedFile {
@@ -242,52 +282,7 @@ export interface ScannedFile {
   size: number;
 }
 
-// ---------------------------------------------------------------------------
-// Walk — parallel per-directory. Measured at 0.06s for 2,608 files, so this has
-// never been the bottleneck; it is parallel only because it costs nothing.
-// ---------------------------------------------------------------------------
-
-async function walk(dir: string, source: UsageSource, acc: string[]): Promise<void> {
-  let dirents;
-  try {
-    dirents = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  await Promise.all(
-    dirents.map(async (d) => {
-      const full = join(dir, d.name);
-      if (d.isDirectory()) await walk(full, source, acc);
-      else if (d.isFile() && d.name.endsWith('.jsonl') && keepScanFile(full, source)) acc.push(full);
-    })
-  );
-}
-
-/** Every scanned jsonl file with its stat metadata, sorted for deterministic merge order. */
-export async function listScannedFiles(): Promise<ScannedFile[]> {
-  const out: ScannedFile[] = [];
-  for (const root of scanRoots()) {
-    const paths: string[] = [];
-    await walk(root.dir, root.source, paths);
-    // Sort within a root so merge order (which decides "first file wins" fields
-    // like projectPath and firstPrompt) is stable across runs and machines.
-    paths.sort();
-    for (const p of paths) out.push({ path: p, source: root.source, mtimeMs: 0, size: 0 });
-  }
-  await runPool(out, 32, async (f) => {
-    try {
-      const s = await stat(f.path);
-      f.mtimeMs = s.mtimeMs;
-      f.size = s.size;
-    } catch {
-      f.mtimeMs = -1;
-      f.size = -1;
-    }
-  });
-  return out.filter((f) => f.size >= 0);
-}
-
-/** Bounded-concurrency map. Shared by the walk, the stat sweep and the parse pass. */
+/** Bounded-concurrency map. Shared by the file listing and the parse pass. */
 export async function runPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -390,6 +385,14 @@ const REJECTION_PATTERNS: RegExp[] = [
   /^Permission for this action was denied by the Claude Code auto mode classifier\b/,
   /^Claude requested permissions to .+ but you haven['’]t granted it yet\b/, // no prompt available
 ];
+
+const short = (v: unknown): string => (typeof v === 'string' ? v.slice(0, 32) : '');
+
+function permOf(pd: any): ToolResultRow['perm'] | undefined {
+  if (!pd || typeof pd !== 'object' || (pd.decision !== 'accept' && pd.decision !== 'reject')) return undefined;
+  const rule = short(pd.ruleSource);
+  return { decision: pd.decision, source: short(pd.source), reason: short(pd.reasonType), ...(rule ? { rule } : {}) };
+}
 
 /** Whether a tool_result is a permission rejection — only an is_error result can be. */
 export function isRejectedToolResult(block: any): boolean {
@@ -639,6 +642,8 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
   const prLinks: PrLinkRow[] = [];
   const turns: TurnRow[] = [];
   const titles: TitleRow[] = [];
+  const costByKey = new Map<string, CostStateRow>(); // sessionId|startTime -> largest record
+  const thinkingByKey = new Map<string, ThinkingRow>();
 
   const rows: FileRows = {
     path, source, mtimeMs, size, insightsSkipped,
@@ -677,7 +682,7 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
 
   // Turn timing (main-session files only): a turn runs prompt → last assistant/tool-result line before the next prompt; older or other-session lines never extend it.
   const trackTurns = !fileIsSidechain && !insightsSkipped;
-  let turn: { key: string; ts: number; sessionId: string; endTs: number; firstReplyTs: number | null } | null = null;
+  let turn: { key: string; ts: number; sessionId: string; endTs: number; firstReplyTs: number | null; origin?: TurnOrigin } | null = null;
   let dequeued = false; // the next user line is queued input being delivered
   const finishTurn = () => {
     // A prompt nothing answered (a local slash command, a limit refusal) is not a turn.
@@ -686,6 +691,7 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
         key: turn.key, ts: turn.ts, sessionId: turn.sessionId, source,
         durationMs: Math.min(turn.endTs - turn.ts, TURN_CAP_MS),
         ttftMs: Math.min(turn.firstReplyTs - turn.ts, TURN_CAP_MS),
+        ...(turn.origin ? { origin: turn.origin } : {}),
       });
     }
     turn = null;
@@ -750,7 +756,7 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
     // Fast path: when only usage rows are wanted, skip lines that cannot be an
     // assistant message without paying for a full parse. Measured 2x on the
     // usage-only corpus. Files that also feed insights need every line parsed.
-    if (insightsSkipped && line.indexOf('"assistant"') === -1 && line.indexOf('-title"') === -1) continue;
+    if (insightsSkipped && line.indexOf('"assistant"') === -1 && line.indexOf('-title"') === -1 && line.indexOf('"cost-state"') === -1) continue;
 
     let obj: any;
     try {
@@ -765,6 +771,31 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
       const title = custom ? obj.customTitle : obj.aiTitle;
       if (typeof title === 'string' && title.trim() && typeof obj.sessionId === 'string' && obj.sessionId) {
         titles.push({ sessionId: obj.sessionId, title: title.trim().slice(0, 200), kind: custom ? 'custom' : 'ai', seq });
+      }
+      continue;
+    }
+
+    // Like titles, cost-state records have no timestamp; cumulative per session, so the largest wins.
+    if (obj.type === 'cost-state') {
+      if (!fileIsSidechain && typeof obj.sessionId === 'string' && obj.sessionId) {
+        const startTime = epochMs(obj.startTime);
+        const k = `${obj.sessionId}|${startTime ?? ''}`;
+        const costUSD = num(obj.totalCostUSD);
+        const prev = costByKey.get(k);
+        if (!prev || costUSD > prev.costUSD) {
+          const models: CostStateRow['models'] = {};
+          if (obj.modelUsage && typeof obj.modelUsage === 'object') {
+            for (const [m, u] of Object.entries<any>(obj.modelUsage)) {
+              models[m] = { costUSD: num(u?.costUSD), thinkingTokens: num(u?.thinkingTokens) };
+            }
+          }
+          costByKey.set(k, {
+            sessionId: obj.sessionId, source, startTime, costUSD,
+            apiMs: num(obj.totalAPIDuration), apiMsNoRetry: num(obj.totalAPIDurationWithoutRetries),
+            toolMs: num(obj.totalToolDuration), wallMs: num(obj.totalDuration),
+            unknownModelCost: obj.hasUnknownModelCost === true, models,
+          });
+        }
       }
       continue;
     }
@@ -831,6 +862,54 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
       } else {
         rows.usage.push(row);
       }
+
+      if (dedupKey !== ':') {
+        // Advisor calls are billed but absent from the top-level usage; one row per advisor model, keyed so repeats of the line collapse.
+        const iterations = usage.iterations;
+        if (Array.isArray(iterations)) {
+          const byModel = new Map<string, UsageRow>();
+          for (const it of iterations) {
+            if (it?.type !== 'advisor_message') continue;
+            const model = typeof it.model === 'string' && it.model ? it.model : 'unknown';
+            let a = byModel.get(model);
+            if (!a) {
+              a = {
+                ...row, dedupKey: `${dedupKey}#advisor:${model}`, model,
+                inputTokens: 0, outputTokens: 0, cacheCreateTokens: 0, cacheReadTokens: 0, cacheWrite1hTokens: 0,
+                webSearchRequests: 0, tools: [], effort: '', reasoningTokens: null, advisor: true,
+              };
+              byModel.set(model, a);
+            }
+            const created = num(it.cache_creation_input_tokens);
+            a.inputTokens += num(it.input_tokens);
+            a.outputTokens += num(it.output_tokens);
+            a.cacheReadTokens += num(it.cache_read_input_tokens);
+            a.cacheCreateTokens += created;
+            a.cacheWrite1hTokens = Math.min((a.cacheWrite1hTokens ?? 0) + num(it.cache_creation?.ephemeral_1h_input_tokens), a.cacheCreateTokens);
+          }
+          for (const a of byModel.values()) {
+            const idx = usageByKey.get(a.dedupKey);
+            if (idx === undefined) {
+              usageByKey.set(a.dedupKey, rows.usage.length);
+              rows.usage.push(a);
+            } else {
+              const prev = rows.usage[idx];
+              if (a.inputTokens + a.outputTokens + a.cacheCreateTokens > prev.inputTokens + prev.outputTokens + prev.cacheCreateTokens) rows.usage[idx] = a;
+            }
+          }
+        }
+
+        const thinkMs = num(obj.thinkingDurationMs);
+        if (thinkMs > 0) {
+          const prev = thinkingByKey.get(dedupKey);
+          if (!prev || thinkMs > prev.ms) {
+            thinkingByKey.set(dedupKey, {
+              key: dedupKey, ts, sessionId, source,
+              isSidechain: fileIsSidechain || obj.isSidechain === true, ms: thinkMs,
+            });
+          }
+        }
+      }
     }
 
     // ---- limit hits (all files) ----
@@ -881,14 +960,14 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
           if (!synthetic && (turn.firstReplyTs === null || ts < turn.firstReplyTs)) turn.firstReplyTs = ts;
         }
       } else if (obj.type === 'user') {
-        const role = userTurnRole(obj, dequeued);
+        const role = userTurnRole(obj, dequeued || obj.turnOrigin != null);
         dequeued = false;
         const key = typeof obj.uuid === 'string' ? obj.uuid : '';
         // A prompt repeated in the same file (resumed history) is not a new turn.
         if (role === 'prompt' && key && !seenPromptKeys.has(key)) {
           seenPromptKeys.add(key);
           finishTurn();
-          turn = { key, ts, sessionId, endTs: ts, firstReplyTs: null };
+          turn = { key, ts, sessionId, endTs: ts, firstReplyTs: null, origin: normOrigin(obj.turnOrigin) };
         } else if (role === 'work' && turn && turn.sessionId === sessionId && ts > turn.endTs) {
           turn.endTs = ts;
         }
@@ -909,7 +988,9 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
       sm.turns++;
       const content = obj.message.content;
       let resultId = ''; // the line's tool_result, which toolUseResult describes
+      const perm = permOf(obj.permissionDecision);
       const succeeded: string[] = [];
+      const resultsBefore = rows.toolResults.length;
 
       const handleText = (t: string) => {
         if (/continued from a previous conversation/i.test(t)) sm.compactions++;
@@ -955,6 +1036,7 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
             rows.toolResults.push({
               toolId, sessionId, isError, rejected, errorText,
               agentIdFromResult: agentIdMatch ? agentIdMatch[1] : null,
+              ...(perm && rows.toolResults.length === resultsBefore ? { perm } : {}),
             });
           }
         }
@@ -1049,6 +1131,8 @@ export async function parseFileRows(file: ScannedFile): Promise<FileRows> {
     }
   }
 
+  rows.costStates = [...costByKey.values()];
+  rows.thinking = [...thinkingByKey.values()];
   rows.sessions = [...sessions.values()];
   rows.corpus = [...corpus.entries()].map(([sessionId, c]) => ({ sessionId, snippets: c.snippets }));
   return rows;

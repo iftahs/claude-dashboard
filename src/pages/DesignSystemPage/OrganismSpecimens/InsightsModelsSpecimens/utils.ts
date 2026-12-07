@@ -11,7 +11,9 @@ import {
   buildInsightKpis,
   buildLanguages,
   buildMcpBreakdown,
+  buildPermissionMix,
   buildRejections,
+  buildTurnOrigins,
   buildRetries,
   buildSubagentStats,
   buildToolUsage,
@@ -49,10 +51,12 @@ import type {
   InsightsRejections,
   InsightsRetries,
   InsightsSummary,
+  InsightsPermissions,
   InsightsTurns,
   InsightsYield,
   LatencyStats,
   ModelsData,
+  TurnExtras,
   ReasoningShare,
   SubagentStats,
   ToolsData,
@@ -397,6 +401,23 @@ export const COMPLEXITY_VIEWS = {
   states: [buildComplexity({ poll: pending(), ...scope('claude') }), buildComplexity({ poll: ok([]), ...scope('claude') })],
 };
 
+const CLAUDE_EXTRAS: TurnExtras = {
+  thinking: { responses: 1900, medianMs: 6200, p90Ms: 31_000, totalMs: 9_800_000 },
+  origins: [
+    { key: 'human', turns: 98, medianMs: 71_000 },
+    { key: 'task_notification', turns: 31, medianMs: 22_000 },
+    { key: 'auto_continuation', turns: 14, medianMs: 48_000 },
+    { key: 'peer', turns: 6, medianMs: 120_000 },
+    { key: 'unknown', turns: 7, medianMs: null },
+  ],
+};
+const CODEX_EXTRAS: TurnExtras = {
+  thinking: null,
+  origins: [
+    { key: 'human', turns: 21, medianMs: 140_000 },
+    { key: 'scheduled', turns: 5, medianMs: 95_000 },
+  ],
+};
 const CLAUDE_LATENCY: LatencyStats = { turns: 156, medianMs: 55_000, p90Ms: 485_000, medianTtftMs: 4700, p90TtftMs: 17_000, activeMs: 27_400_000 };
 const CODEX_LATENCY: LatencyStats = { turns: 26, medianMs: 130_000, p90Ms: 574_000, medianTtftMs: 3100, p90TtftMs: 8500, activeMs: 6_100_000 };
 const BUCKETS: [string, number, number][] = [
@@ -412,16 +433,59 @@ const BUCKETS: [string, number, number][] = [
 
 function turns(claude: boolean, codex: boolean): InsightsTurns {
   const stats = claude && codex ? { ...CLAUDE_LATENCY, turns: 182, activeMs: 33_500_000 } : claude ? CLAUDE_LATENCY : CODEX_LATENCY;
+  const extras = claude ? CLAUDE_EXTRAS : CODEX_EXTRAS;
   return {
     ...stats,
+    ...extras,
     histogram: BUCKETS.map(([label, c, x]) => {
       const claudeCount = claude ? c : 0;
       const codexCount = codex ? x : 0;
       return { label, upToMs: null, claude: claudeCount, codex: codexCount, total: claudeCount + codexCount };
     }),
-    byPlatform: { claude: claude ? CLAUDE_LATENCY : null, codex: codex ? CODEX_LATENCY : null },
+    byPlatform: {
+      claude: claude ? { ...CLAUDE_LATENCY, ...CLAUDE_EXTRAS } : null,
+      codex: codex ? { ...CODEX_LATENCY, ...CODEX_EXTRAS } : null,
+    },
   };
 }
+
+const CLAUDE_PERMISSIONS = {
+  decided: 4200,
+  unrecorded: 640,
+  byHow: [
+    { key: 'classifier', accepts: 2100, rejects: 14 },
+    { key: 'mode', accepts: 900, rejects: 0 },
+    { key: 'rule', accepts: 700, rejects: 0 },
+    { key: 'hook', accepts: 120, rejects: 3 },
+    { key: 'user', accepts: 340, rejects: 23 },
+  ],
+  askedByTool: [{ name: 'Bash', asked: 310, calls: 2400 }],
+};
+const CODEX_PERMISSIONS = {
+  decided: 800,
+  unrecorded: 55,
+  byHow: [
+    { key: 'guardian', accepts: 720, rejects: 31 },
+    { key: 'user', accepts: 0, rejects: 49 },
+  ],
+  askedByTool: [{ name: 'Bash', asked: 49, calls: 800 }],
+};
+
+function permissions(claude: boolean, codex: boolean): InsightsPermissions {
+  const only = claude ? CLAUDE_PERMISSIONS : CODEX_PERMISSIONS;
+  return { ...only, byPlatform: { claude: claude ? CLAUDE_PERMISSIONS : null, codex: codex ? CODEX_PERMISSIONS : null } };
+}
+
+const EMPTY_ORIGINS: InsightsTurns = { ...turns(true, false), origins: [] };
+
+export const MIX_VIEWS = [
+  buildPermissionMix({ poll: ok(permissions(true, false)), ...scope('claude') }),
+  buildPermissionMix({ poll: ok(permissions(false, true)), ...scope('codex') }),
+  buildPermissionMix({ poll: ok(permissions(true, true)), ...scope('both') }),
+  buildTurnOrigins({ poll: ok(turns(true, true)), ...scope('both') }),
+  buildTurnOrigins({ poll: ok(EMPTY_ORIGINS), ...scope('claude') }),
+  buildPermissionMix({ poll: pending(), ...scope('claude') }),
+];
 
 export const LATENCY_VIEWS = {
   claude: buildTurnLatency({ poll: ok(turns(true, false)), ...scope('claude') }),

@@ -49,7 +49,7 @@ function data(over: Partial<InsightsData> & { results?: ToolResultRecord[] } = {
   return {
     toolCalls: [], toolResults: new Map(results.map((r) => [r.id, r])), taskSpawns: [],
     sessionsMeta: new Map(), searchCorpus: new Map(),
-    limitHits: [], rateLimitSnaps: [], lineChanges: [], prLinks: [], turns: [],
+    limitHits: [], rateLimitSnaps: [], lineChanges: [], prLinks: [], turns: [], thinking: [],
     ...rest,
   };
 }

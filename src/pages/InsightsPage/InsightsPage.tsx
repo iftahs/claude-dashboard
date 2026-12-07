@@ -10,6 +10,7 @@ import { FileChurn } from '@/components/design-system/organisms/FileChurn/FileCh
 import { InsightKpis } from '@/components/design-system/organisms/InsightKpis/InsightKpis';
 import { LanguageBreakdown } from '@/components/design-system/organisms/LanguageBreakdown/LanguageBreakdown';
 import { McpBreakdown } from '@/components/design-system/organisms/McpBreakdown/McpBreakdown';
+import { MixBreakdown } from '@/components/design-system/organisms/MixBreakdown/MixBreakdown';
 import { RejectionsPanel } from '@/components/design-system/organisms/RejectionsPanel/RejectionsPanel';
 import { RetryPanel } from '@/components/design-system/organisms/RetryPanel/RetryPanel';
 import { SubagentStatsPanel } from '@/components/design-system/organisms/SubagentStatsPanel/SubagentStatsPanel';
@@ -64,6 +65,7 @@ export function InsightsPage() {
               <RejectionsPanel view={page.rejections} />
               <RetryPanel view={page.retries} />
             </SplitLayout>
+            <MixBreakdown view={page.permissions} />
           </>
         ) : null}
 
@@ -97,6 +99,7 @@ export function InsightsPage() {
           <>
             <ComplexityScatter view={page.complexity} />
             <TurnLatency view={page.turns} />
+            <MixBreakdown view={page.turnOrigins} />
           </>
         ) : null}
       </div>

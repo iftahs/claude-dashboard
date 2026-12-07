@@ -30,8 +30,9 @@ import { scanRoots, type ScanRoot, type UsageSource } from './scan.ts';
  * invalidates every cached blob.
  *   2: Codex rollouts (scan-pass-codex.ts) join the store; `source: 'codex'` rows.
  *   8: usage rows carry cacheWrite1hTokens / webSearchRequests; oversized files emit session partials and titles.
+ *   9: advisor usage rows, cost-state and thinking-time rows, tool-result permission decisions, turn origin.
  */
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 export function cacheDir(): string {
   return process.env.DASHBOARD_CACHE_DIR || join(homedir(), '.claude-dashboard-cache');
@@ -109,7 +110,7 @@ export function slimRows(rows: FileRows): FileRows {
     for (const id of s.gitPushIds) gitIds.add(id);
   }
   const toolResults = (rows.toolResults ?? [])
-    .filter((r) => r.isError || gitIds.has(r.toolId) || r.agentIdFromResult)
+    .filter((r) => r.isError || gitIds.has(r.toolId) || r.agentIdFromResult || r.perm)
     .map((r) => ({
       toolId: r.toolId,
       sessionId: r.sessionId,
@@ -117,6 +118,7 @@ export function slimRows(rows: FileRows): FileRows {
       rejected: r.rejected === true,
       errorText: '',
       agentIdFromResult: r.agentIdFromResult ?? null,
+      ...(r.perm ? { perm: r.perm } : {}),
     }));
 
   return {
@@ -137,6 +139,8 @@ export function slimRows(rows: FileRows): FileRows {
     prLinks: rows.prLinks ?? [],
     turns: rows.turns ?? [],
     titles: rows.titles ?? [],
+    costStates: rows.costStates ?? [],
+    thinking: rows.thinking ?? [],
   };
 }
 
@@ -266,18 +270,27 @@ export function storeReady(): Promise<void> {
 }
 
 /** Every cached file version, keyed by path. Empty when the store is unavailable. */
+const LOAD_PAGE = 200;
+
 export async function loadRows(): Promise<Map<string, CachedFile>> {
   await storeReady();
   const out = new Map<string, CachedFile>();
   if (disabled || !db) return out;
   try {
     const t0 = performance.now();
-    for (const r of db.prepare('SELECT path, mtime_ms, size, rows FROM files').all()) {
-      try {
-        out.set(r.path, { mtimeMs: r.mtime_ms, size: r.size, rows: JSON.parse(r.rows) });
-      } catch {
-        /* a single corrupt blob just means that file gets re-parsed */
+    const page = db.prepare('SELECT rowid AS id, path, mtime_ms, size, rows FROM files WHERE rowid > ? ORDER BY rowid LIMIT ?');
+    for (let after = 0; ; ) {
+      const batch = page.all(after, LOAD_PAGE);
+      for (const r of batch) {
+        try {
+          out.set(r.path, { mtimeMs: r.mtime_ms, size: r.size, rows: JSON.parse(r.rows) });
+        } catch {
+          /* a single corrupt blob just means that file gets re-parsed */
+        }
       }
+      if (batch.length < LOAD_PAGE) break;
+      after = batch[batch.length - 1].id;
+      await new Promise((resolve) => setImmediate(resolve)); // let other requests run between pages
     }
     console.log(`[store] loaded ${out.size} cached files in ${Math.round(performance.now() - t0)}ms`);
   } catch (e) {

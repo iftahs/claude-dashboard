@@ -56,6 +56,9 @@ export const TurnLatency = memo(function TurnLatency({ view, className }: TurnLa
                     <TableCell header numeric>
                       First token
                     </TableCell>
+                    <TableCell header numeric>
+                      Thinking
+                    </TableCell>
                   </TableRow>
                 </thead>
                 <tbody>
@@ -70,6 +73,7 @@ export const TurnLatency = memo(function TurnLatency({ view, className }: TurnLa
                       </TableCell>
                       <TableCell numeric>{row.p90}</TableCell>
                       <TableCell numeric>{row.firstToken}</TableCell>
+                      <TableCell numeric>{row.thinking}</TableCell>
                     </TableRow>
                   ))}
                 </tbody>

@@ -10,6 +10,7 @@ import { FileChurn } from '@/components/design-system/organisms/FileChurn/FileCh
 import { InsightKpis } from '@/components/design-system/organisms/InsightKpis/InsightKpis';
 import { LanguageBreakdown } from '@/components/design-system/organisms/LanguageBreakdown/LanguageBreakdown';
 import { McpBreakdown } from '@/components/design-system/organisms/McpBreakdown/McpBreakdown';
+import { MixBreakdown } from '@/components/design-system/organisms/MixBreakdown/MixBreakdown';
 import { ModelBreakdown } from '@/components/design-system/organisms/ModelBreakdown/ModelBreakdown';
 import { RejectionsPanel } from '@/components/design-system/organisms/RejectionsPanel/RejectionsPanel';
 import { RetryPanel } from '@/components/design-system/organisms/RetryPanel/RetryPanel';
@@ -34,6 +35,7 @@ import {
   LANGUAGE_VIEWS,
   LATENCY_VIEWS,
   MCP_VIEWS,
+  MIX_VIEWS,
   MODEL_VIEWS,
   PLAIN_ROWS,
   REJECTION_VIEWS,
@@ -207,6 +209,14 @@ export function InsightsModelsSpecimens() {
         <SplitLayout>
           {LATENCY_VIEWS.states.map((view, index) => (
             <TurnLatency key={index} view={view} />
+          ))}
+        </SplitLayout>
+      </Specimen>
+
+      <Specimen name="MixBreakdown" note="Approvals under Claude, Codex and both, turn origins under both, then no turns and loading" layout="stack">
+        <SplitLayout columns={3}>
+          {MIX_VIEWS.map((view, index) => (
+            <MixBreakdown key={index} view={view} />
           ))}
         </SplitLayout>
       </Specimen>

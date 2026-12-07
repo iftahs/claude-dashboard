@@ -36,6 +36,8 @@ export interface UsageEvent {
   source: UsageSource; // 'code' = Claude Code CLI, 'cowork' = desktop local-agent mode, 'codex' = OpenAI Codex (ChatGPT desktop)
   effort?: string; // reasoning effort ('' / absent when the log doesn't say)
   reasoningTokens?: number | null; // thinking/reasoning part of outputTokens; null = not reported
+  /** Server-side advisor model call: billed usage that is in no top-level `usage` number. */
+  advisor?: true;
 }
 
 export function claudeDir(): string {

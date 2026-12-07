@@ -5,6 +5,21 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.5] - 2026-12-07
+
+### Added
+- Parse advisor usage, CLI cost records, permission decisions, thinking time and turn origins
+- Show advisor usage, CLI-reported cost, approval routes, thinking time and turn origins
+
+### Changed
+- Fix the expected median in the agent-started turns test
+
+### Fixed
+- Stop slow scans from blocking the dashboard
+- Build the workflows list from the shared file listing
+- Reread only directories with recent activity between full listing passes
+- Keep agent-started turns out of the turn-time stats
+
 ## [1.0.4] - 2026-11-15
 
 ### Added
@@ -490,6 +505,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Live-API fallback to the local logs when there is no active block
   (`resets_at = null`).
 
+[1.0.5]: https://github.com/iftahs/claude-dashboard/releases/tag/v1.0.5
 [1.0.4]: https://github.com/iftahs/claude-dashboard/releases/tag/v1.0.4
 [1.0.3]: https://github.com/iftahs/claude-dashboard/releases/tag/v1.0.3
 [1.0.2]: https://github.com/iftahs/claude-dashboard/releases/tag/v1.0.2

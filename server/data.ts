@@ -16,7 +16,8 @@
  */
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { listScannedFiles, parseFiles, type FileRows, type ScannedFile } from './scan-pass.ts';
+import { forceFullListing, listScannedFiles } from './file-list.ts';
+import { parseFiles, type FileRows, type ScannedFile } from './scan-pass.ts';
 import { mergeRows, reduceArchive, type ReducedArchive } from './merge.ts';
 import { readSessionMetas, scanRoots, type ScanRoot, type UsageEvent, type UsageSource } from './scan.ts';
 import type { InsightsData } from './insights-scan.ts';
@@ -26,7 +27,10 @@ import {
 } from './event-store.ts';
 
 const TTL_MS = 5000;
-const MAX_STALE_MS = 30_000;
+/** Upper bound on the pause between rescans (see scanInterval). */
+const MAX_INTERVAL_MS = 60_000;
+/** An idle dashboard still rescans this often, so the next visit never finds a days-long backlog to parse. */
+const IDLE_REFRESH_MS = 5 * 60_000;
 
 /** Memo-token resolution (see dataFingerprint) — memoised output never trails the scan clock by more than this. */
 const MEMO_BUCKET_MS = 60_000;
@@ -57,7 +61,20 @@ let events: UsageEvent[] = [];
 let insights: InsightsData | null = null;
 let computedAt = 0;
 let fingerprint = -1;
-let inflight: Promise<void> | null = null;
+/** The running scan and the invalidation generation it started under. */
+let inflight: { promise: Promise<void>; gen: number } | null = null;
+/** Bumped by invalidateData; a scan started under generation g satisfies it only once it completes. */
+let invalidGen = 0;
+let scannedGen = 0;
+let idleTimer: NodeJS.Timeout | null = null;
+/** Callers that arrived before any data existed; released by the first preview or merge, whichever lands first. */
+let firstDataWaiters: Array<() => void> = [];
+
+function releaseFirstData(): void {
+  const waiting = firstDataWaiters;
+  firstDataWaiters = [];
+  for (const done of waiting) done();
+}
 let loadedFromStore = false;
 
 /** What the current `events` / `insights` were merged from; null until the first merge. */
@@ -303,6 +320,25 @@ async function rescan(): Promise<void> {
     if (!hit || hit.mtimeMs !== f.mtimeMs || hit.size !== f.size) stale.push(f);
   }
 
+  // First scan after a start with a warm store: answer requests from the cached rows while the backlog parses.
+  if (stale.length && mergedFrom === null && rowCache.size) {
+    const tp = performance.now();
+    const rows: FileRows[] = [];
+    for (const f of files) {
+      const hit = rowCache.get(f.path);
+      if (hit) rows.push(hit.rows);
+    }
+    const merged = mergeRows(rows, await readSessionMetas());
+    events = merged.events;
+    insights = merged.insights;
+    fingerprint = hash53(`preview|${fingerprintOf(files)}`);
+    computedAt = Date.now();
+    releaseFirstData();
+    console.log(
+      `[store] preview: ${rows.length} cached files (${stale.length} to parse), ${events.length} events in ${Math.round(performance.now() - tp)}ms`
+    );
+  }
+
   if (stale.length) {
     const parsed = await parseFiles(stale);
     for (const rows of parsed) {
@@ -428,26 +464,59 @@ async function rescan(): Promise<void> {
 
 export type Freshness = 'fresh' | 'stale' | 'block';
 
-export function freshness(now: number, computedAt: number): Freshness {
-  if (computedAt === 0) return 'block';
-  const age = now - computedAt;
-  if (age < TTL_MS) return 'fresh';
-  return age < MAX_STALE_MS ? 'stale' : 'block';
+/** Pause between rescans: twice the last scan's duration, so a slow mount is not scanned back to back. */
+export function scanInterval(lastScanMs: number): number {
+  return Math.min(MAX_INTERVAL_MS, Math.max(TTL_MS, 2 * lastScanMs));
 }
 
-/** Refresh if the TTL elapsed; concurrent callers share one in-flight scan and wait for it only on 'block'. */
+/** 'block' only with no merge yet or after an explicit invalidation; otherwise any existing merge is served, and rescanned in the background once `minInterval` has passed. */
+export function freshness(now: number, computedAt: number, minInterval = TTL_MS, invalidated = false): Freshness {
+  if (computedAt === 0 || invalidated) return 'block';
+  return now - computedAt < minInterval ? 'fresh' : 'stale';
+}
+
+function startScan(): NonNullable<typeof inflight> {
+  if (inflight) return inflight;
+  const gen = invalidGen;
+  const run = {
+    gen,
+    promise: rescan()
+      .then(() => {
+        scannedGen = Math.max(scannedGen, gen);
+      })
+      .catch((e) => {
+        console.error('[store] scan failed:', e);
+      })
+      .finally(() => {
+        inflight = null;
+        releaseFirstData();
+      }),
+  };
+  inflight = run;
+  return run;
+}
+
+/** Rescan when due; concurrent callers share one in-flight scan and wait for it only when there is nothing to serve or the data was invalidated. */
 async function ensureFresh(): Promise<void> {
-  const state = freshness(Date.now(), computedAt);
+  const state = freshness(Date.now(), computedAt, scanInterval(lastStats.ms), scannedGen < invalidGen);
   if (state === 'fresh') return;
-  // Cleared by the scan itself: on the stale path no caller awaits it.
-  inflight ??= rescan()
-    .catch((e) => {
-      console.error('[store] scan failed:', e);
-    })
-    .finally(() => {
-      inflight = null;
-    });
-  if (state === 'block') await inflight;
+  if (state === 'stale') {
+    startScan();
+    return;
+  }
+  if (computedAt === 0 && scannedGen >= invalidGen) {
+    // Nothing to serve yet: the preview merge is enough, the backlog parse is not worth waiting for.
+    const run = startScan();
+    await Promise.race([run.promise, new Promise<void>((resolve) => firstDataWaiters.push(resolve))]);
+    return;
+  }
+  for (;;) {
+    const run = startScan();
+    const afterInvalidation = run.gen >= invalidGen;
+    await run.promise;
+    // A scan that began before the invalidation cannot satisfy it; one started after it settles the wait even if it failed.
+    if (afterInvalidation) return;
+  }
 }
 
 // `token` is dataFingerprint() read with the snapshot: memoise under it, not under module state read after a later await.
@@ -462,7 +531,7 @@ export async function getInsights(): Promise<{ insights: InsightsData; computedA
     insights: insights ?? {
       toolCalls: [], toolResults: new Map(), taskSpawns: [],
       sessionsMeta: new Map(), searchCorpus: new Map(),
-      limitHits: [], rateLimitSnaps: [], lineChanges: [], prLinks: [], turns: [],
+      limitHits: [], rateLimitSnaps: [], lineChanges: [], prLinks: [], turns: [], thinking: [],
     },
     computedAt,
     token: dataFingerprint(),
@@ -478,15 +547,20 @@ export function dataFingerprint(): number {
   return memoToken(fingerprint, computedAt);
 }
 
-/** Prime both caches at boot — one pass now instead of two competing ones. */
+/** Prime both caches at boot — one pass now instead of two competing ones — then keep them warm while nobody is looking. */
 export async function primeData(): Promise<void> {
   await storeReady();
   await ensureFresh();
+  idleTimer ??= setInterval(() => {
+    if (freshness(Date.now(), computedAt, scanInterval(lastStats.ms)) !== 'fresh') startScan();
+  }, IDLE_REFRESH_MS);
+  idleTimer.unref();
 }
 
-/** Make the next getEvents/getInsights rescan instead of serving the TTL cache. */
+/** Make the next getEvents/getInsights wait for a scan that starts after this call. */
 export function invalidateData(): void {
-  computedAt = 0;
+  invalidGen++;
+  forceFullListing();
 }
 
 export interface ArchiveSummary {
@@ -513,14 +587,14 @@ export async function archiveSummary(): Promise<ArchiveSummary> {
 
 /** Waits out an in-flight scan first, so it cannot re-add what was just forgotten; resolves false when the store could not delete it. */
 export async function forgetArchivedHistory(): Promise<boolean> {
-  if (inflight) await inflight;
+  if (inflight) await inflight.promise;
   const ok = await forgetArchive();
   if (!ok) return false; // the store still holds it, so the merge must keep it too
   archive.clear();
   archiveMerge = null;
   archiveGen++;
   // A scan that began during the delete may already hold the old archive, and its computedAt would undo the invalidation.
-  while (inflight) await inflight;
+  while (inflight) await inflight.promise;
   invalidateData();
   return true;
 }

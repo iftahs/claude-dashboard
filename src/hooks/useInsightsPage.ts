@@ -22,11 +22,13 @@ import {
   buildInsightKpis,
   buildLanguages,
   buildMcpBreakdown,
+  buildPermissionMix,
   buildRejections,
   buildRetries,
   buildSubagentStats,
   buildToolUsage,
   buildTurnLatency,
+  buildTurnOrigins,
   buildYield,
   insightsDescription,
   parseInsightView,
@@ -43,6 +45,7 @@ import {
   type InsightViewTab,
   type LanguageBreakdownView,
   type McpBreakdownView,
+  type MixBreakdownView,
   type RejectionsPanelView,
   type RetryPanelView,
   type SubagentStatsPanelView,
@@ -58,6 +61,7 @@ import type {
   InsightsErrors,
   InsightsLanguages,
   InsightsMcp,
+  InsightsPermissions,
   InsightsRejections,
   InsightsRetries,
   InsightsSummary,
@@ -79,6 +83,7 @@ export interface InsightsPageView {
   kpis: InsightKpisView;
   errors: ErrorBreakdownView;
   rejections: RejectionsPanelView;
+  permissions: MixBreakdownView;
   retries: RetryPanelView;
   tools: ToolUsageView;
   mcp: McpBreakdownView;
@@ -90,6 +95,7 @@ export interface InsightsPageView {
   churn: FileChurnView;
   complexity: ComplexityScatterView;
   turns: TurnLatencyView;
+  turnOrigins: MixBreakdownView;
 }
 
 interface SectionBuilderInput<T> {
@@ -135,6 +141,7 @@ export function useInsightsPage(): InsightsPageView {
   const summary = usePolling<InsightsSummary>(q('/api/insights/summary'), POLL);
   const insightErrors = usePolling<InsightsErrors>(onReliability ? q('/api/insights/errors') : '', POLL);
   const insightRejections = usePolling<InsightsRejections>(onReliability ? q('/api/insights/rejections') : '', POLL);
+  const insightPermissions = usePolling<InsightsPermissions>(onReliability ? q('/api/insights/permissions') : '', POLL);
   const insightRetries = usePolling<InsightsRetries>(onReliability ? q('/api/insights/retries') : '', POLL);
   const tools = usePolling<ToolsData>(onTools ? q('/api/insights/tools') : '', POLL);
   const insightMcp = usePolling<InsightsMcp>(onTools ? q('/api/insights/mcp-servers') : '', POLL);
@@ -155,6 +162,7 @@ export function useInsightsPage(): InsightsPageView {
   const scope = useMemo<SectionScope>(() => ({ platform, days: insightDays, sectionAi }), [platform, insightDays, sectionAi]);
   const errors = useInsightSection(insightErrors, 'errors', buildErrorBreakdown, scope);
   const rejections = useInsightSection(insightRejections, 'rejections', buildRejections, scope);
+  const permissions = useInsightSection(insightPermissions, 'permissions', buildPermissionMix, scope);
   const retries = useInsightSection(insightRetries, 'retries', buildRetries, scope);
   const toolUsage = useInsightSection(tools, 'tools', buildToolUsage, scope);
   const mcp = useInsightSection(insightMcp, 'mcp', buildMcpBreakdown, scope);
@@ -166,6 +174,7 @@ export function useInsightsPage(): InsightsPageView {
   const churn = useInsightSection(insightChurn, 'churn', buildFileChurn, scope);
   const complexity = useInsightSection(insightComplexity, 'complexity', buildComplexity, scope);
   const turns = useInsightSection(insightTurns, 'turns', buildTurnLatency, scope);
+  const turnOrigins = useInsightSection(insightTurns, 'turn-origins', buildTurnOrigins, scope);
 
   const onViewChange = useCallback(
     (next: InsightView) => {
@@ -198,6 +207,7 @@ export function useInsightsPage(): InsightsPageView {
     kpis,
     errors,
     rejections,
+    permissions,
     retries,
     tools: toolUsage,
     mcp,
@@ -209,5 +219,6 @@ export function useInsightsPage(): InsightsPageView {
     churn,
     complexity,
     turns,
+    turnOrigins,
   };
 }

@@ -308,6 +308,30 @@ function platformSplit(summary: SessionSummary, platform: Platform, format: (par
   return `Claude ${format(summary.claude)} · Codex ${format(summary.codex)}`;
 }
 
+function signedPercent(estimated: number, reported: number): string {
+  const diff = Math.round(((estimated - reported) / reported) * 100);
+  return diff === 0 ? '0%' : `${diff > 0 ? '+' : '−'}${Math.abs(diff)}%`;
+}
+
+function reportedCostTile(summary: SessionSummary, platform: Platform): SessionStatView {
+  const cli = summary.cliCost;
+  const base = {
+    key: 'reported-cost',
+    label: 'Reported cost',
+    help: "The cost Claude Code itself logged for these sessions, next to the dashboard's estimate over the same sessions. Only sessions where the CLI logged its own total count; Codex logs no cost of its own.",
+  };
+  if (platform === 'codex') return { ...base, value: DASH, sub: 'Codex logs no cost of its own', split: null };
+  if (!cli || cli.reported <= 0) {
+    return { ...base, value: DASH, sub: 'No session logged a cost', split: platform === 'both' ? 'Codex logs no cost of its own' : null };
+  }
+  return {
+    ...base,
+    value: usd(cli.reported),
+    sub: `Estimate ~${usd(cli.estimated)} (${signedPercent(cli.estimated, cli.reported)})`,
+    split: platform === 'both' ? 'Claude sessions only · Codex logs none' : null,
+  };
+}
+
 // Each tile is computed over exactly the sessions the history lists, not a separate window.
 function statTiles(summary: SessionSummary, platform: Platform): SessionStatView[] {
   const total = summary.total;
@@ -348,6 +372,7 @@ function statTiles(summary: SessionSummary, platform: Platform): SessionStatView
       split: platformSplit(summary, platform, linesLabel),
       help: `Lines added and removed by file edits in these ${noun}, subagents included, counted from each edit's diff. Failed or declined edits changed nothing and are not counted.`,
     },
+    reportedCostTile(summary, platform),
   ];
 }
 

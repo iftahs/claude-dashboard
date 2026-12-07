@@ -6,6 +6,7 @@ import type { SectionSkeleton, SectionState } from '@/lib/section';
 import { localYmd, type WeekStart } from '@/lib/week';
 import type {
   Bucket,
+  ClaudeSplit,
   CodexSplit,
   DailyActivity,
   LiteLlmSpend,
@@ -525,7 +526,7 @@ export function sourcesHelp(platform: Platform): string {
   if (platform === 'both') {
     return 'Split of effective tokens (and equivalent cost) between Claude Code (CLI), Cowork (desktop local-agent mode) and Codex (ChatGPT desktop) over the selected window.';
   }
-  return 'Split of effective tokens (and equivalent cost) between Claude Code (CLI) and Cowork (desktop local-agent mode) over the selected window.';
+  return 'Split of effective tokens (and equivalent cost) between Claude Code (CLI), Cowork (desktop local-agent mode) and the advisor model over the selected window. Advisor calls are made server-side on a stronger model while a session runs; they are real billed usage that no transcript line shows on its own.';
 }
 
 function costPerDayHelp(platform: Platform): string {
@@ -835,6 +836,17 @@ function segments(parts: { key: string; label: string; color: string; totals: To
 export function computeSourceSplit(bySource: SourceSplit): SplitSegment[] {
   return segments(
     SOURCE_ORDER.map((key) => ({ key, label: SOURCE_LABEL[key], color: SOURCE_COLOR[key], totals: bySource[key] })),
+  );
+}
+
+export function computeClaudeSplit(claudeSplit: ClaudeSplit): SplitSegment[] {
+  return segments(
+    (['code', 'cowork', 'advisor'] as const).map((key) => ({
+      key,
+      label: SURFACE_LABEL[key],
+      color: SURFACE_COLOR[key],
+      totals: claudeSplit[key],
+    })),
   );
 }
 

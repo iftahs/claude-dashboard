@@ -13,14 +13,19 @@ import type {
   InsightsErrors,
   InsightsLanguages,
   InsightsMcp,
+  InsightsPermissions,
   InsightsRejections,
   InsightsRetries,
   InsightsSummary,
   InsightsTurns,
   InsightsYield,
   LatencyStats,
+  OriginStats,
+  PermissionStats,
   SubagentStats,
   ToolsData,
+  TurnExtras,
+  TurnOrigin,
 } from '@/types';
 
 export type InsightDays = '7' | '14' | '30';
@@ -1049,6 +1054,7 @@ export interface LatencyPlatformRowView {
   median: string;
   p90: string;
   firstToken: string;
+  thinking: string;
 }
 
 export interface LatencyBucketView {
@@ -1088,7 +1094,11 @@ function formatActive(ms: number): string {
   return hours >= 1 ? `${hours.toFixed(1)}h` : `${Math.round(ms / 60_000)}m`;
 }
 
-function latencyFacts(stats: LatencyStats): InsightFactView[] {
+function thinkingMedian(stats: TurnExtras): string {
+  return stats.thinking ? formatLatency(stats.thinking.medianMs) : '—';
+}
+
+function latencyFacts(stats: LatencyStats & TurnExtras, codex: boolean): InsightFactView[] {
   const fact = (key: string, label: string, ms: number | null, help: string): InsightFactView => ({
     key,
     label,
@@ -1101,6 +1111,22 @@ function latencyFacts(stats: LatencyStats): InsightFactView[] {
     fact('p90', 'p90 turn', stats.p90Ms, '90% of turns finished faster than this — the long tail.'),
     fact('ttft', 'Median first token', stats.medianTtftMs, 'Time from your prompt to the first reply.'),
     fact('ttft90', 'p90 first token', stats.p90TtftMs, 'The slow end of time-to-first-token.'),
+    {
+      key: 'thinking',
+      label: 'Median thinking',
+      value: thinkingMedian(stats),
+      tone: 'default',
+      help: codex
+        ? 'Codex does not log how long the model thinks.'
+        : 'How long the model spends thinking on a typical response, as logged by Claude Code.',
+    },
+    {
+      key: 'thinking-p90',
+      label: 'p90 thinking',
+      value: stats.thinking ? formatLatency(stats.thinking.p90Ms) : '—',
+      tone: 'default',
+      help: codex ? 'Codex does not log how long the model thinks.' : 'The slow end of thinking time per response.',
+    },
   ];
 }
 
@@ -1142,12 +1168,13 @@ export function buildTurnLatency({ poll, platform, days, ai }: SectionInput<Insi
         median: formatLatency(stats.medianMs),
         p90: formatLatency(stats.p90Ms),
         firstToken: formatLatency(stats.medianTtftMs),
+        thinking: thinkingMedian(stats),
       });
     }
   }
   return {
     ...view,
-    facts: both ? [] : latencyFacts(data),
+    facts: both ? [] : latencyFacts(data, platform === 'codex'),
     platforms,
     totals: `${compact(data.turns)} ${plural(data.turns, 'turn', 'turns')} · ${formatActive(data.activeMs)} active`,
     histogram: data.histogram.map((bucket) => ({ label: bucket.label, claude: bucket.claude, codex: bucket.codex, total: bucket.total })),
@@ -1157,5 +1184,228 @@ export function buildTurnLatency({ poll, platform, days, ai }: SectionInput<Insi
           { key: 'codex', label: PLATFORM_NAME.codex, color: PLATFORM_COLORS.codex },
         ]
       : [{ key: 'total', label: 'Turns', color: PLATFORM_COLORS[platform === 'codex' ? 'codex' : 'claude'] }],
+  };
+}
+
+export interface MixFactView {
+  key: string;
+  label: string;
+  value: string;
+  help?: string;
+}
+
+export interface MixGroupView {
+  key: string;
+  label: string | null;
+  ariaLabel: string;
+  rows: InsightRankedRow[];
+}
+
+export interface MixBreakdownView extends InsightSectionView {
+  facts: MixFactView[];
+  groups: MixGroupView[];
+  note: string | null;
+}
+
+function mixShare(part: number, whole: number): string {
+  if (whole <= 0) return '0%';
+  const value = (part / whole) * 100;
+  return value > 0 && value < 1 ? '<1%' : `${Math.round(value)}%`;
+}
+
+function mixGroups<T>(
+  platform: Platform,
+  scoped: T | null,
+  byPlatform: Record<InsightPlatform, T | null> | undefined,
+): { key: InsightPlatform; label: string | null; stats: T }[] {
+  if (platform !== 'both') return scoped ? [{ key: platform === 'codex' ? 'codex' : 'claude', label: null, stats: scoped }] : [];
+  return INSIGHT_PLATFORMS.flatMap((key) => {
+    const stats = byPlatform?.[key];
+    return stats ? [{ key, label: PLATFORM_NAME[key], stats }] : [];
+  });
+}
+
+const CLAUDE_HOW: readonly { key: string; label: string }[] = [
+  { key: 'classifier', label: 'Auto-mode classifier' },
+  { key: 'mode', label: 'Permission mode' },
+  { key: 'rule', label: 'Allow rule' },
+  { key: 'hook', label: 'Hook' },
+  { key: 'user', label: 'You approved' },
+  { key: 'other', label: 'Other' },
+];
+
+function mixRow(key: string, label: string, count: number, decided: number, max: number, secondary?: string): InsightRankedRow {
+  return {
+    key,
+    label,
+    percent: share(count, max),
+    value: `${count.toLocaleString('en-US')} · ${mixShare(count, decided)}`,
+    ...(secondary ? { secondary } : {}),
+  };
+}
+
+function permissionRows(platform: InsightPlatform, stats: PermissionStats): InsightRankedRow[] {
+  const found = (key: string) => stats.byHow.find((entry) => entry.key === key);
+  const specs: { key: string; label: string; count: number; declined?: number }[] = [];
+  if (platform === 'claude') {
+    for (const { key, label } of CLAUDE_HOW) specs.push({ key, label, count: found(key)?.accepts ?? 0, declined: found(key)?.rejects ?? 0 });
+  } else {
+    specs.push(
+      { key: 'guardian-allow', label: 'Guardian approved', count: found('guardian')?.accepts ?? 0 },
+      { key: 'guardian-deny', label: 'Guardian denied', count: found('guardian')?.rejects ?? 0 },
+      { key: 'user-allow', label: 'You approved', count: found('user')?.accepts ?? 0 },
+      { key: 'user-deny', label: 'You declined', count: found('user')?.rejects ?? 0 },
+    );
+  }
+  const shown = specs.filter((spec) => spec.count > 0 || (spec.declined ?? 0) > 0);
+  const max = Math.max(1, ...shown.map((spec) => spec.count));
+  return shown.map((spec) =>
+    mixRow(spec.key, spec.label, spec.count, stats.decided, max, spec.declined ? `${spec.declined.toLocaleString('en-US')} declined` : undefined),
+  );
+}
+
+function permissionFacts(platform: InsightPlatform, stats: PermissionStats, prefix: string): MixFactView[] {
+  const codex = platform === 'codex';
+  const asked = stats.askedByTool.reduce((sum, tool) => sum + tool.asked, 0);
+  const userDecisions = stats.byHow.filter((entry) => entry.key === 'user').reduce((sum, entry) => sum + entry.accepts + entry.rejects, 0);
+  return [
+    {
+      key: `${platform}-unasked`,
+      label: `${prefix}Decided without asking you`,
+      value: stats.decided > 0 ? `${(((stats.decided - userDecisions) / stats.decided) * 100).toFixed(1)}%` : '—',
+      help: codex
+        ? 'Share of recorded decisions made by the guardian auto-reviewer instead of by you.'
+        : 'Share of recorded decisions made by the classifier, the permission mode, a rule or a hook instead of a prompt to you.',
+    },
+    {
+      key: `${platform}-asked`,
+      label: `${prefix}${codex ? 'Declined by you per 100 actions' : 'Asked you per 100 calls'}`,
+      value: stats.decided > 0 ? ((asked / stats.decided) * 100).toFixed(1) : '—',
+      help: codex
+        ? 'Actions you declined when Codex asked, per 100 actions with a recorded decision.'
+        : 'Permission prompts shown to you, per 100 calls with a recorded decision.',
+    },
+  ];
+}
+
+function unrecordedNote(parts: { label: string | null; codex: boolean; count: number }[]): string | null {
+  const lines = parts
+    .filter((part) => part.count > 0)
+    .map((part) => {
+      const n = part.count.toLocaleString('en-US');
+      const what = part.codex ? `About ${n} actions` : `${n} calls`;
+      return `${part.label ? `${part.label}: ` : ''}${what} had no recorded decision (older versions do not log one) and are left out of the shares.`;
+    });
+  return lines.length ? lines.join(' ') : null;
+}
+
+export function buildPermissionMix({ poll, platform, days, ai }: SectionInput<InsightsPermissions>): MixBreakdownView {
+  const codex = platform === 'codex';
+  const view: MixBreakdownView = {
+    title: codex ? 'How actions were approved' : 'How tool calls were approved',
+    description: `Who or what decided each ${codex ? 'action' : 'call'}, ${windowLabel(days)}`,
+    help: codex
+      ? "Who decided each Codex action: the guardian auto-reviewer, or you when Codex asked. Shares are of actions with a recorded decision; actions with none are counted in the note, never as zero."
+      : "Who decided each tool call: the auto-mode classifier, the permission mode, one of your allow rules, a hook, or you at a prompt. Shares are of calls with a recorded decision; calls from CLI versions that log none are counted in the note, never as zero.",
+    state: pendingState(poll, 'approvals', 'bars', 4),
+    ai,
+    facts: [],
+    groups: [],
+    note: null,
+  };
+  const data = poll.data;
+  if (!data) return view;
+  const groups = mixGroups<PermissionStats>(platform, data, data.byPlatform).filter((group) => group.stats.decided > 0);
+  if (groups.length === 0) {
+    return {
+      ...view,
+      state: { kind: 'empty', title: 'No recorded decisions in this window', description: 'Newer versions log who approved each call; older sessions do not.' },
+      note: unrecordedNote(
+        mixGroups<PermissionStats>(platform, data, data.byPlatform).map((group) => ({ label: group.label, codex: group.key === 'codex', count: group.stats.unrecorded })),
+      ),
+    };
+  }
+  return {
+    ...view,
+    facts: groups.flatMap((group) => permissionFacts(group.key, group.stats, group.label ? `${group.label} · ` : '')),
+    groups: groups.map((group) => ({
+      key: group.key,
+      label: group.label,
+      ariaLabel: `${group.label ? `${group.label} ` : ''}${group.key === 'codex' ? 'actions' : 'calls'} by who approved them`,
+      rows: permissionRows(group.key, group.stats),
+    })),
+    note: unrecordedNote(groups.map((group) => ({ label: group.label, codex: group.key === 'codex', count: group.stats.unrecorded }))),
+  };
+}
+
+const ORIGIN_ORDER: readonly { key: TurnOrigin | 'unknown'; label: string }[] = [
+  { key: 'human', label: 'You' },
+  { key: 'peer', label: 'Another agent' },
+  { key: 'scheduled', label: 'Schedule' },
+  { key: 'task_notification', label: 'Task notification' },
+  { key: 'auto_continuation', label: 'Auto-continue' },
+  { key: 'host_synthetic', label: 'App' },
+  { key: 'other', label: 'Other' },
+  { key: 'unknown', label: 'Not logged' },
+];
+
+function originRows(origins: readonly OriginStats[]): InsightRankedRow[] {
+  const total = origins.reduce((sum, origin) => sum + origin.turns, 0);
+  const shown = ORIGIN_ORDER.flatMap(({ key, label }) => {
+    const found = origins.find((origin) => origin.key === key);
+    return found && found.turns > 0 ? [{ key, label, turns: found.turns, medianMs: found.medianMs }] : [];
+  });
+  const max = Math.max(1, ...shown.map((origin) => origin.turns));
+  return shown.map((origin) => ({
+    key: origin.key,
+    label: origin.label,
+    percent: share(origin.turns, max),
+    value: `${origin.turns.toLocaleString('en-US')} · ${mixShare(origin.turns, total)}`,
+    secondary: formatLatency(origin.medianMs),
+  }));
+}
+
+function originFacts(origins: readonly OriginStats[], key: string, prefix: string): MixFactView[] {
+  const known = origins.filter((origin) => origin.key !== 'unknown').reduce((sum, origin) => sum + origin.turns, 0);
+  if (known === 0) return [];
+  const human = origins.find((origin) => origin.key === 'human')?.turns ?? 0;
+  return [
+    {
+      key: `${key}-unprompted`,
+      label: `${prefix}Started without you`,
+      value: mixShare(known - human, known),
+      help: 'Share of turns that something other than your own prompt started: another agent, a schedule, a task notification, an automatic continuation or the app. Turns whose log does not say are left out.',
+    },
+  ];
+}
+
+export function buildTurnOrigins({ poll, platform, days, ai }: SectionInput<InsightsTurns>): MixBreakdownView {
+  const view: MixBreakdownView = {
+    title: 'Who started turns',
+    description: `Turns by what started them, with the median turn time, ${windowLabel(days)}`,
+    help: 'What set each turn off: your own prompt, another agent, a schedule, a task notification, an automatic continuation, or the app itself. The right-hand figure is the median time of those turns. "Not logged" is turns whose transcript does not say.',
+    state: pendingState(poll, 'turn origins', 'bars', 4),
+    ai,
+    facts: [],
+    groups: [],
+    note: null,
+  };
+  const data = poll.data;
+  if (!data) return view;
+  const groups = mixGroups<LatencyStats & TurnExtras>(platform, data, data.byPlatform)
+    .map((group) => ({ ...group, origins: group.stats.origins ?? [] }))
+    .filter((group) => group.origins.some((origin) => origin.turns > 0));
+  if (groups.length === 0) {
+    return { ...view, state: { kind: 'empty', title: 'No turns in this window', description: 'A turn is counted once the agent finishes replying.' } };
+  }
+  return {
+    ...view,
+    facts: groups.flatMap((group) => originFacts(group.origins, group.key, group.label ? `${group.label} · ` : '')),
+    groups: groups.map((group) => ({
+      key: group.key,
+      label: group.label,
+      ariaLabel: `${group.label ? `${group.label} ` : ''}turns by what started them`,
+      rows: originRows(group.origins),
+    })),
   };
 }
