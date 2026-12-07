@@ -33,7 +33,7 @@ export function SessionsPage() {
         </PageHeader>
       }
     >
-      <StatGridLayout>
+      <StatGridLayout columns={5}>
         <SessionStatsGrid view={page.stats} />
       </StatGridLayout>
 

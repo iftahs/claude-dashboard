@@ -27,13 +27,14 @@ export function titleScope(platform: Platform): string {
   return platform === 'claude' ? '' : ` · ${PLATFORM_NOUN[platform]}`;
 }
 
-export type SurfaceKey = UsageSource | 'chat' | 'other';
+export type SurfaceKey = UsageSource | 'chat' | 'advisor' | 'other';
 
 // One colour per surface on every chart that splits by surface (Live's weekly breakdown, Trends' sources split).
 export const SURFACE_COLOR: Record<SurfaceKey, string> = {
   code: 'rgb(var(--platform-claude))',
   cowork: 'rgb(var(--tag-2))',
   chat: 'rgb(var(--tag-6))',
+  advisor: 'rgb(var(--tag-5))',
   codex: 'rgb(var(--platform-codex))',
   other: 'rgb(var(--tag-untagged))',
 };
@@ -42,6 +43,7 @@ export const SURFACE_LABEL: Record<SurfaceKey, string> = {
   code: 'Claude Code',
   cowork: 'Cowork',
   chat: 'Chats',
+  advisor: 'Advisor',
   codex: 'Codex',
   other: 'Other',
 };

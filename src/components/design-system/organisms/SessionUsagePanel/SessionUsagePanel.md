@@ -32,10 +32,10 @@
 | `state` | `SectionState \| null` | Loading (bars), error, or empty (no session, or no priced request); `null` once there is data. |
 | `picker` | `{ label, value, options } \| null` | The ten most recent sessions, each labelled by title and project. |
 | `limits` | `SessionUsageLimitView[]` | The plan's live windows (`key`, `label`, `value`, `percent`, `tone`, `note`), built from the shared live limits of the session's platform. Empty hides the block. |
-| `facts` | `SessionUsageFactView[]` | Only what the log has: cost, active time, lines (`changes` carries the added and removed halves), web searches, cache hit. |
+| `facts` | `SessionUsageFactView[]` | Only what the log has: cost, Claude Code's own cost, active time, API time, tool time, thinking tokens, lines (`changes` carries the added and removed halves), web searches, cache hit. |
 | `shares` | `SessionUsageShareView[]` | One legend entry per model with its share of the cost; drawn when there are two or more. |
 | `models` | `SessionUsageModelView[]` | One table row per model: input, output, cache read, cache write, cost. |
-| `contributors` | `SessionUsageContributorView[]` | Subagents, skills, MCP servers and plugins by share of the cost. Hidden when empty. |
+| `contributors` | `SessionUsageContributorView[]` | Subagents, skills, MCP servers, plugins and the advisor model by share of the cost. Hidden when empty. |
 | `tip` | `string \| null` | From `sessionUsageTip()`; null when nothing stands out. |
 | `partialNote` | `string \| null` | Set when the transcript was over the 64 MB cap. |
 

@@ -2,7 +2,7 @@ import { displayModel } from '@/lib/agents';
 import { compact, usd } from '@/lib/format';
 import { modelColor } from '@/lib/palette';
 import type { SectionState } from '@/lib/section';
-import { formatDurationMs } from '@/lib/sessions';
+import { formatDurationMs, formatTurnMs } from '@/lib/sessions';
 import type { LiveMeterTone, PlanLimitRowView } from '@/lib/views/live';
 import { PARTIAL_NOTE, formatDate, sessionLabel } from '@/lib/views/sessions';
 import type { SessionContributor, SessionMeta, SessionUsageData, SessionUsageModel } from '@/types';
@@ -86,7 +86,7 @@ export interface SessionUsageView {
 const TITLE = 'Session usage';
 const HELP =
   "What one session cost and where it went, priced from local logs at list API prices, so it is an estimate and not a bill. Limits are your plan's live windows. Cache hit is the share of input tokens served from the prompt cache (cache reads over input, cache reads and cache writes). The breakdown lists each model's tokens, and what's contributing ranks the subagents, skills, MCP servers and plugins behind the cost. One request can count under several of them, so those shares can add up to more than 100%.";
-const KIND_BADGE: Record<SessionContributor['kind'], string> = { subagent: 'subagent', skill: 'skill', mcp: 'MCP', plugin: 'plugin' };
+const KIND_BADGE: Record<SessionContributor['kind'], string> = { subagent: 'subagent', skill: 'skill', mcp: 'MCP', plugin: 'plugin', advisor: 'Advisor' };
 
 function percent(share: number): string {
   return share > 0 && share < 0.01 ? '<1%' : `${Math.round(share * 100)}%`;
@@ -122,6 +122,17 @@ function facts(data: SessionUsageData): SessionUsageFactView[] {
     const removed = `−${data.linesRemoved.toLocaleString()}`;
     fact('lines', 'Lines', `${added} ${removed}`, { changes: { added, removed } });
   }
+  const cli = data.cli;
+  if (cli) {
+    fact('cli-cost', "Claude Code's cost", `${cli.unknownModelCost ? '≥' : ''}${usd(cli.costUSD)}`, {
+      help: cli.unknownModelCost
+        ? "The cost Claude Code itself logged for this session, next to the estimate above. It could not price every model it used, so the real figure is at least this."
+        : 'The cost Claude Code itself logged for this session, next to the estimate above.',
+    });
+    if (cli.apiMs > 0) fact('api-time', 'API time', formatTurnMs(cli.apiMs), { help: 'Time spent waiting on model responses, as logged by Claude Code.' });
+    if (cli.toolMs > 0) fact('tool-time', 'Tool time', formatTurnMs(cli.toolMs), { help: 'Time spent running tools, as logged by Claude Code.' });
+    if (cli.thinkingTokens > 0) fact('thinking', 'Thinking tokens', compact(cli.thinkingTokens), { help: 'Tokens the model spent thinking, as logged by Claude Code.' });
+  }
   if (data.webSearches > 0) fact('searches', 'Web searches', data.webSearches.toLocaleString());
   if (data.models.length > 0) {
     fact('cache', 'Cache hit', `${Math.round(data.cacheHitRate * 100)}%`, {
@@ -150,7 +161,7 @@ function contributorRows(contributors: readonly SessionContributor[]): SessionUs
   const top = shown[0]?.share ?? 1;
   return shown.map((c) => ({
     key: `${c.kind}:${c.name}`,
-    label: c.name,
+    label: c.kind === 'advisor' ? displayModel(c.name) : c.name,
     badge: KIND_BADGE[c.kind],
     percent: Math.min(100, (c.share / top) * 100),
     value: percent(c.share),

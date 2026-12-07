@@ -32,6 +32,7 @@ import {
   sourcesSplitLoading,
   buildSpendKpis,
   cacheSeriesFor,
+  computeClaudeSplit,
   computeCodexSplit,
   computeSourceSplit,
   parseTrendsView,
@@ -195,12 +196,16 @@ export function useTrendsPage(): TrendsPageView {
     [showCodexCompare, serverDays, localDays, codexCompareLoading, codexCompareFailed, weekDays],
   );
 
-  // Split by what the platform has: Code and Cowork, Codex threads and guardian reviews, or all three under Both. A Code-only user gets no split.
+  // Claude: Code, Cowork and Advisor (two or more non-zero parts); Codex: threads and guardian reviews; Both: the three surfaces.
   const surfaceSplit = both || (showSurfaceToggle && source === 'all');
   const sources = useMemo(() => {
     if (!weeklyData) return weeklyLoading && (platform === 'codex' || surfaceSplit) ? sourcesSplitLoading(weekDays, platform) : null;
     if (platform === 'codex') {
       return buildSourcesSplit(weeklyData.codexSplit ? computeCodexSplit(weeklyData.codexSplit) : null, weekDays, platform);
+    }
+    if (platform === 'claude') {
+      const parts = weeklyData.claudeSplit ? computeClaudeSplit(weeklyData.claudeSplit) : [];
+      return parts.length > 1 ? buildSourcesSplit(parts, weekDays, platform) : null;
     }
     if (!surfaceSplit) return null;
     return buildSourcesSplit(weeklyData.bySource ? computeSourceSplit(weeklyData.bySource) : null, weekDays, platform);

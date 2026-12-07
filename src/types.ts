@@ -1073,7 +1073,7 @@ export interface SessionUsageModel {
 }
 
 export interface SessionContributor {
-  kind: 'subagent' | 'skill' | 'mcp' | 'plugin';
+  kind: 'subagent' | 'skill' | 'mcp' | 'plugin' | 'advisor';
   name: string;
   /** Share of the session's cost (Codex: effective tokens), 0..1. */
   share: number;

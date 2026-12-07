@@ -1,7 +1,7 @@
 # SessionStatsGrid
 
 **Level:** Organism
-**Purpose:** The four session totals as stat tiles: how many sessions, the longest active one, the median turn time and the lines changed, each with a Claude and Codex split under Both.
+**Purpose:** The five session totals as stat tiles: how many sessions, the longest active one, the median turn time, the lines changed and the cost Claude Code reported, each with a Claude and Codex split under Both.
 
 ## When to use
 
@@ -28,9 +28,9 @@
 
 ## States
 
-- `loading` - four cards with the stat skeleton.
+- `loading` - five cards with the stat skeleton.
 - `error` - one card across the whole row saying what failed.
-- `ready` - the four tiles.
+- `ready` - the five tiles. The last, Reported cost, is the Claude Code CLI's own cost total with the dashboard's estimate over the same sessions and the difference; it is a dash with a note when no session logged one, and always under Codex.
 
 ## Usage
 
@@ -39,7 +39,7 @@ import { SessionStatsGrid } from '@/components/design-system/organisms/SessionSt
 ```
 
 ```tsx
-<StatGridLayout>
+<StatGridLayout columns={5}>
   <SessionStatsGrid view={page.stats} />
 </StatGridLayout>
 ```

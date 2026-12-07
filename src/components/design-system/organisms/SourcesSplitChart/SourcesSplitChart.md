@@ -1,15 +1,15 @@
 # SourcesSplitChart
 
 **Level:** Organism
-**Purpose:** Card that splits the range's effective tokens between surfaces, or between Codex thread kinds, as one segmented bar over a row per part with its tokens, share and estimated cost.
+**Purpose:** Card that splits the range's effective tokens between surfaces and the advisor model, or between Codex thread kinds, as one segmented bar over a row per part with its tokens, share and estimated cost.
 
 ## When to use
 
-- The Trends page when the selection covers more than one surface: Claude Code and Cowork, all three under Both, or threads and guardian reviews under Codex.
+- The Trends page when two or more parts are non-zero: Claude Code, Cowork and the advisor model under Claude, all three surfaces under Both, or threads and guardian reviews under Codex.
 
 ## When NOT to use
 
-- A single surface - there is nothing to split, so the page leaves the card out.
+- A single part - there is nothing to split, so the page leaves the card out.
 - A split over time - use a chart.
 - A share against a limit - use `MeterRow`.
 
@@ -42,7 +42,7 @@ import { SourcesSplitChart } from '@/components/design-system/organisms/SourcesS
 ## Notes
 
 - Memoised on `view`: build it in a `useMemo` in the page hook.
-- Surface colours come from `SURFACE_COLOR` in `@/lib/platform`, the same mapping the weekly breakdown on Live usage draws with.
+- Surface colours come from `SURFACE_COLOR` in `@/lib/platform`, the same mapping the weekly breakdown on Live usage draws with; the advisor model takes `tag-5`.
 - A part with no tokens in the range is dropped by the builder, and the card is not rendered when no part is left.
 
 ## Motion
