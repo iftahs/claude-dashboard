@@ -16,10 +16,10 @@
  */
 
 import { createReadStream } from 'node:fs';
-import { readdir, stat, readFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { readdir, readFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { claudeDir } from './scan.ts';
+import { sharedWorkflowListing } from './file-list.ts';
 import { projectNameOf, projectPathForFile } from './project-path.ts';
 import { blendedRatePerMillion } from './pricing.ts';
 import { readScriptInfo, matchCall, commonPrefixLen, stripBoilerplate } from './workflow-script.ts';
@@ -156,10 +156,6 @@ const ALLOWED_STATES = new Set<WorkflowAgentState>(['done', 'running', 'queued',
 
 // ── Helpers (shared with subagents-live.ts conventions) ──────────────────────
 
-function projectsDir(): string {
-  return join(claudeDir(), 'projects');
-}
-
 function num(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : 0;
 }
@@ -186,10 +182,15 @@ export function coerceState(s: unknown): WorkflowAgentState {
     : 'done';
 }
 
+interface RunDirFiles {
+  journal?: { mtime: number; size: number };
+  agents: { agentId: string; path: string; mtime: number; size: number }[];
+}
 interface DiscoveredDir {
   runId: string;
   dir: string; // .../subagents/workflows/wf_<id>
   sessionDir: string; // .../<session>
+  files: RunDirFiles; // from the shared listing — no readdir/stat per run dir
 }
 interface DiscoveredJournal {
   runId: string;
@@ -198,66 +199,34 @@ interface DiscoveredJournal {
   size: number;
 }
 
-/**
- * Iterate projects/<proj>/<session>/ and collect final journals + run dirs.
- * Avoids walking transcripts/file-history — only reads the two relevant subtrees.
- */
+/** Final journals + run dirs (with their files) from the shared file listing — no walk of its own. */
 async function discover(): Promise<{ dirs: DiscoveredDir[]; journals: DiscoveredJournal[] }> {
-  const dirs: DiscoveredDir[] = [];
-  const journals: DiscoveredJournal[] = [];
-  const root = projectsDir();
-
-  let projects: string[] = [];
-  try {
-    projects = (await readdir(root, { withFileTypes: true }))
-      .filter((d) => d.isDirectory())
-      .map((d) => d.name);
-  } catch {
-    return { dirs, journals };
-  }
-
-  for (const proj of projects) {
-    const projDir = join(root, proj);
-    let sessions: string[] = [];
-    try {
-      sessions = (await readdir(projDir, { withFileTypes: true }))
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name);
-    } catch {
-      continue;
-    }
-    for (const sess of sessions) {
-      const sessionDir = join(projDir, sess);
-
-      // Final journals: <session>/workflows/wf_*.json
-      const wfDir = join(sessionDir, 'workflows');
-      try {
-        for (const f of await readdir(wfDir, { withFileTypes: true })) {
-          if (!f.isFile() || !/^wf_.+\.json$/.test(f.name)) continue;
-          const path = join(wfDir, f.name);
-          try {
-            const s = await stat(path);
-            journals.push({ runId: f.name.replace(/\.json$/, ''), path, mtime: s.mtimeMs, size: s.size });
-          } catch {
-            /* skip */
-          }
-        }
-      } catch {
-        /* no workflows dir */
-      }
-
-      // Run dirs: <session>/subagents/workflows/wf_*/
-      const runRoot = join(sessionDir, 'subagents', 'workflows');
-      try {
-        for (const d of await readdir(runRoot, { withFileTypes: true })) {
-          if (!d.isDirectory() || !/^wf_/.test(d.name)) continue;
-          dirs.push({ runId: d.name, dir: join(runRoot, d.name), sessionDir });
-        }
-      } catch {
-        /* no run dirs */
-      }
+  const listing = await sharedWorkflowListing(DISCOVER_TTL);
+  const byDir = new Map<string, RunDirFiles>();
+  const dirs: DiscoveredDir[] = listing.runDirs.map((dir) => {
+    const files: RunDirFiles = { agents: [] };
+    byDir.set(dir, files);
+    return { runId: basename(dir), dir, sessionDir: dirname(dirname(dirname(dir))), files };
+  });
+  for (const f of listing.files) {
+    if (f.source !== 'code') continue;
+    const files = byDir.get(dirname(f.path));
+    if (!files) continue;
+    const name = basename(f.path);
+    if (name === 'journal.jsonl') files.journal = { mtime: f.mtimeMs, size: f.size };
+    else {
+      const agentId = agentIdFromFileName(name);
+      if (agentId) files.agents.push({ agentId, path: f.path, mtime: f.mtimeMs, size: f.size });
     }
   }
+  const live = new Set(dirs.map((d) => join(d.dir, 'journal.jsonl')));
+  for (const p of journalMemo.keys()) if (!live.has(p)) journalMemo.delete(p);
+  const journals = listing.journals.map((j) => ({
+    runId: basename(j.path, '.json'),
+    path: j.path,
+    mtime: j.mtimeMs,
+    size: j.size,
+  }));
   return { dirs, journals };
 }
 
@@ -274,87 +243,85 @@ export async function locateRun(
   return { dir: d.dir, sessionDir: d.sessionDir, journalPath: journals.find((j) => j.runId === runId)?.path ?? null };
 }
 
-interface DirProbe {
-  dirMtime: number;
-  journalMtime: number;
-  newestAgentMtime: number;
+interface JournalKeys {
   startedKeys: Set<string>;
   resultKeys: Set<string>;
   /** agentIds the journal already logged a `result` for — exact, unlike mtime freshness. */
   doneAgentIds: Set<string>;
-  agentFiles: { agentId: string; path: string; mtime: number; size: number }[];
 }
 
-async function probeRunDir(dir: string): Promise<DirProbe> {
-  const probe: DirProbe = {
-    dirMtime: 0,
-    journalMtime: 0,
-    newestAgentMtime: 0,
-    startedKeys: new Set(),
-    resultKeys: new Set(),
-    doneAgentIds: new Set(),
-    agentFiles: [],
-  };
-  try {
-    probe.dirMtime = (await stat(dir)).mtimeMs;
-  } catch {
-    /* ignore */
-  }
+interface DirProbe extends JournalKeys {
+  journalMtime: number;
+  newestAgentMtime: number;
+  /** Newest journal/agent mtime — the run dir's own mtime is not listed, and a new file always carries its own. */
+  newestMtime: number;
+  agentFiles: RunDirFiles['agents'];
+}
 
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return probe;
-  }
+const MAX_RUN_JOURNAL = 5 * 1024 * 1024;
 
-  for (const e of entries) {
-    if (!e.isFile()) continue;
-    const full = join(dir, e.name);
-    if (e.name === 'journal.jsonl') {
-      try {
-        probe.journalMtime = (await stat(full)).mtimeMs;
-      } catch {
-        /* ignore */
-      }
+// Split on '\n', never readline: it also breaks on U+2028/U+2029, which are legal inside JSON strings.
+export function parseJournalKeys(text: string): JournalKeys {
+  const keys: JournalKeys = { startedKeys: new Set(), resultKeys: new Set(), doneAgentIds: new Set() };
+  for (const line of text.split('\n')) {
+    if (line.length < 2) continue;
+    let obj: any;
+    try {
+      obj = JSON.parse(line);
+    } catch {
       continue;
     }
-    const agentId = agentIdFromFileName(e.name);
-    if (agentId) {
-      try {
-        const s = await stat(full);
-        probe.agentFiles.push({ agentId, path: full, mtime: s.mtimeMs, size: s.size });
-        if (s.mtimeMs > probe.newestAgentMtime) probe.newestAgentMtime = s.mtimeMs;
-      } catch {
-        /* skip */
-      }
+    if (obj?.type === 'started' && typeof obj.key === 'string') keys.startedKeys.add(obj.key);
+    else if (obj?.type === 'result' && typeof obj.key === 'string') {
+      keys.resultKeys.add(obj.key);
+      if (typeof obj.agentId === 'string') keys.doneAgentIds.add(obj.agentId);
     }
   }
+  return keys;
+}
 
-  // Parse journal.jsonl for started/result keys (in-flight = started − result).
-  const journalPath = join(dir, 'journal.jsonl');
+const journalMemo = new Map<string, { mtime: number; size: number; keys: JournalKeys }>();
+
+/** Started/result keys of a run's `journal.jsonl`, re-read only when its (mtime, size) changed. */
+async function readJournalKeys(path: string, mtime: number, size: number): Promise<JournalKeys> {
+  const hit = journalMemo.get(path);
+  if (hit && hit.mtime === mtime && hit.size === size) return hit.keys;
+  let keys: JournalKeys = { startedKeys: new Set(), resultKeys: new Set(), doneAgentIds: new Set() };
   try {
-    const s = await stat(journalPath);
-    if (s.size <= 5 * 1024 * 1024) {
-      const rl = createInterface({ input: createReadStream(journalPath, { encoding: 'utf8' }), crlfDelay: Infinity });
-      for await (const line of rl) {
-        if (!line || line.length < 2) continue;
-        let obj: any;
-        try {
-          obj = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (obj?.type === 'started' && typeof obj.key === 'string') probe.startedKeys.add(obj.key);
-        else if (obj?.type === 'result' && typeof obj.key === 'string') {
-          probe.resultKeys.add(obj.key);
-          if (typeof obj.agentId === 'string') probe.doneAgentIds.add(obj.agentId);
-        }
-      }
-    }
+    if (size <= MAX_RUN_JOURNAL) keys = parseJournalKeys(await readFile(path, 'utf8'));
+    journalMemo.set(path, { mtime, size, keys });
   } catch {
     /* no journal */
   }
+  return keys;
+}
+
+/** Mtimes and agent files straight from the listing; the journal keys are loaded separately, only for runs that need them. */
+function probeFromListing(d: DiscoveredDir): DirProbe {
+  const journalMtime = d.files.journal?.mtime ?? 0;
+  const newestAgentMtime = d.files.agents.reduce((m, a) => Math.max(m, a.mtime), 0);
+  return {
+    journalMtime,
+    newestAgentMtime,
+    newestMtime: Math.max(journalMtime, newestAgentMtime),
+    agentFiles: d.files.agents,
+    startedKeys: new Set(),
+    resultKeys: new Set(),
+    doneAgentIds: new Set(),
+  };
+}
+
+async function fillJournalKeys(probe: DirProbe, d: DiscoveredDir): Promise<void> {
+  if (!d.files.journal) return;
+  const keys = await readJournalKeys(join(d.dir, 'journal.jsonl'), d.files.journal.mtime, d.files.journal.size);
+  probe.startedKeys = keys.startedKeys;
+  probe.resultKeys = keys.resultKeys;
+  probe.doneAgentIds = keys.doneAgentIds;
+}
+
+export async function probeRunDir(d: DiscoveredDir): Promise<DirProbe> {
+  const probe = probeFromListing(d);
+  await fillJournalKeys(probe, d);
   return probe;
 }
 
@@ -436,7 +403,7 @@ async function readAgentMeta(dir: string, agentId: string): Promise<{ agentType:
 }
 
 async function buildLiveRun(d: DiscoveredDir, probe: DirProbe): Promise<WorkflowRun> {
-  const newest = Math.max(probe.dirMtime, probe.journalMtime, probe.newestAgentMtime);
+  const newest = probe.newestMtime;
   const project = await projectOfFile(d.dir);
 
   // Parse only the newest few agent transcripts to bound cost on 100-agent runs.
@@ -485,7 +452,7 @@ async function buildLiveRun(d: DiscoveredDir, probe: DirProbe): Promise<Workflow
   const agentCount = Math.max(probe.startedKeys.size, probe.agentFiles.length);
   const runningAgents = Math.max(0, probe.startedKeys.size - probe.resultKeys.size);
   const earliestStart = agents.reduce((min, a) => (a.startedAt > 0 ? Math.min(min, a.startedAt) : min), Infinity);
-  const startedAt = earliestStart === Infinity ? probe.dirMtime : earliestStart;
+  const startedAt = earliestStart === Infinity ? probe.newestMtime : earliestStart;
   const tokens = agents.reduce((s, a) => s + a.tokens, 0);
   const name = info?.name || script?.name || '(workflow)';
   const defaultModel =
@@ -656,11 +623,11 @@ async function computeWorkflows(): Promise<WorkflowsData> {
   const liveRunIds = new Set<string>();
 
   for (const d of dirs) {
-    const probe = await probeRunDir(d.dir);
+    const probe = probeFromListing(d);
     const final = journalByRunId.get(d.runId);
-    const newest = Math.max(probe.dirMtime, probe.journalMtime, probe.newestAgentMtime);
-    const isLive = now - newest < LIVE_WINDOW && (!final || (await peekSummary(final)).status !== 'completed');
+    const isLive = now - probe.newestMtime < LIVE_WINDOW && (!final || (await peekSummary(final)).status !== 'completed');
     if (isLive) {
+      await fillJournalKeys(probe, d);
       live.push(await buildLiveRun(d, probe));
       liveRunIds.add(d.runId);
     } else if (final) {

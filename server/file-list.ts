@@ -29,8 +29,34 @@ export function shouldDescend(dir: string, childName: string, source: UsageSourc
   return childName === 'projects';
 }
 
+export interface WorkflowJournalFile {
+  path: string;
+  mtimeMs: number;
+  size: number;
+}
+
+export interface WorkflowListing {
+  files: ScannedFile[];
+  /** Final run summaries: `<projects>/<proj>/<session>/workflows/wf_*.json`. */
+  journals: WorkflowJournalFile[];
+  /** Run dirs: `<projects>/<proj>/<session>/subagents/workflows/wf_*`. */
+  runDirs: string[];
+}
+
+interface WalkAcc {
+  jsonl: string[];
+  journals: string[];
+  runDirs: string[];
+}
+
+/** Which workflow artefact a dirent is, from its dir's path below the code root (`[proj, session, ...]`). */
+export function workflowKind(rel: string[], name: string, isDir: boolean): 'journal' | 'runDir' | null {
+  if (isDir) return rel.length === 4 && rel[2] === 'subagents' && rel[3] === 'workflows' && /^wf_/.test(name) ? 'runDir' : null;
+  return rel.length === 3 && rel[2] === 'workflows' && /^wf_.+\.json$/.test(name) ? 'journal' : null;
+}
+
 // Cheap on the host (~0.06 s for 2,608 files) but ~1 ms per file op through the Docker bind mount, where it dominates.
-async function walk(dir: string, source: UsageSource, acc: string[]): Promise<void> {
+async function walk(dir: string, source: UsageSource, acc: WalkAcc, rel: string[]): Promise<void> {
   let dirents;
   try {
     dirents = await readdir(dir, { withFileTypes: true });
@@ -40,32 +66,33 @@ async function walk(dir: string, source: UsageSource, acc: string[]): Promise<vo
   await Promise.all(
     dirents.map(async (d) => {
       const full = join(dir, d.name);
-      if (d.isDirectory()) {
-        if (shouldDescend(dir, d.name, source)) await walk(full, source, acc);
-      } else if (d.isFile() && d.name.endsWith('.jsonl') && keepScanFile(full, source)) acc.push(full);
+      const isDir = d.isDirectory();
+      const kind = source === 'code' ? workflowKind(rel, d.name, isDir) : null;
+      if (isDir) {
+        if (kind === 'runDir') acc.runDirs.push(full);
+        if (shouldDescend(dir, d.name, source)) await walk(full, source, acc, source === 'code' ? [...rel, d.name] : rel);
+      } else if (kind === 'journal' && d.isFile()) acc.journals.push(full);
+      else if (d.isFile() && d.name.endsWith('.jsonl') && keepScanFile(full, source)) acc.jsonl.push(full);
     })
   );
 }
 
 let known = new Map<string, KnownStat>();
+let knownJournals = new Map<string, KnownStat>();
 let lastFullStat = 0;
-let lastList: { at: number; files: ScannedFile[] } | null = null;
-let inflight: Promise<ScannedFile[]> | null = null;
+let lastList: { at: number; listing: WorkflowListing } | null = null;
+let inflight: Promise<WorkflowListing> | null = null;
 
-async function listPass(): Promise<ScannedFile[]> {
-  const now = Date.now();
-  const fullSweep = now - lastFullStat >= FULL_STAT_MS;
-  const out: ScannedFile[] = [];
-  for (const root of scanRoots()) {
-    const paths: string[] = [];
-    await walk(root.dir, root.source, paths);
-    // Sort within a root so merge order (which decides "first file wins" fields) is stable across runs and machines.
-    paths.sort();
-    for (const p of paths) out.push({ path: p, source: root.source, mtimeMs: 0, size: 0 });
-  }
-  const toStat: ScannedFile[] = [];
-  for (const f of out) {
-    const k = known.get(f.path);
+async function statTiered<T extends KnownStat>(
+  items: T[],
+  pathOf: (t: T) => string,
+  knownMap: Map<string, KnownStat>,
+  now: number,
+  fullSweep: boolean
+): Promise<T[]> {
+  const toStat: T[] = [];
+  for (const f of items) {
+    const k = knownMap.get(pathOf(f));
     if (needsStat(k, now, fullSweep)) toStat.push(f);
     else {
       f.mtimeMs = k!.mtimeMs;
@@ -74,7 +101,7 @@ async function listPass(): Promise<ScannedFile[]> {
   }
   await runPool(toStat, STAT_CONCURRENCY, async (f) => {
     try {
-      const s = await stat(f.path);
+      const s = await stat(pathOf(f));
       f.mtimeMs = s.mtimeMs;
       f.size = s.size;
     } catch {
@@ -82,24 +109,49 @@ async function listPass(): Promise<ScannedFile[]> {
       f.size = -1;
     }
   });
-  const files = out.filter((f) => f.size >= 0);
-  known = new Map(files.map((f) => [f.path, { mtimeMs: f.mtimeMs, size: f.size }]));
-  if (fullSweep) lastFullStat = now;
-  return files;
+  return items.filter((f) => f.size >= 0);
 }
 
-/** One walk at a time, shared by every caller; a list completed less than `maxAgeMs` ago is returned as is. Always complete, never partial. */
-export function sharedFileList(maxAgeMs: number): Promise<ScannedFile[]> {
-  if (lastList && Date.now() - lastList.at < maxAgeMs) return Promise.resolve(lastList.files);
+async function listPass(): Promise<WorkflowListing> {
+  const now = Date.now();
+  const fullSweep = now - lastFullStat >= FULL_STAT_MS;
+  const out: ScannedFile[] = [];
+  const journalOut: WorkflowJournalFile[] = [];
+  const runDirs: string[] = [];
+  for (const root of scanRoots()) {
+    const acc: WalkAcc = { jsonl: [], journals: [], runDirs: [] };
+    await walk(root.dir, root.source, acc, []);
+    // Sort within a root so merge order (which decides "first file wins" fields) is stable across runs and machines.
+    acc.jsonl.sort();
+    for (const p of acc.jsonl) out.push({ path: p, source: root.source, mtimeMs: 0, size: 0 });
+    for (const p of acc.journals.sort()) journalOut.push({ path: p, mtimeMs: 0, size: 0 });
+    runDirs.push(...acc.runDirs.sort());
+  }
+  const files = await statTiered(out, (f) => f.path, known, now, fullSweep);
+  const journals = await statTiered(journalOut, (j) => j.path, knownJournals, now, fullSweep);
+  known = new Map(files.map((f) => [f.path, { mtimeMs: f.mtimeMs, size: f.size }]));
+  knownJournals = new Map(journals.map((j) => [j.path, { mtimeMs: j.mtimeMs, size: j.size }]));
+  if (fullSweep) lastFullStat = now;
+  return { files, journals, runDirs };
+}
+
+/** One walk at a time, shared by every caller; a listing completed less than `maxAgeMs` ago is returned as is. Always complete, never partial. */
+export function sharedWorkflowListing(maxAgeMs: number): Promise<WorkflowListing> {
+  if (lastList && Date.now() - lastList.at < maxAgeMs) return Promise.resolve(lastList.listing);
   inflight ??= listPass()
-    .then((files) => {
-      lastList = { at: Date.now(), files };
-      return files;
+    .then((listing) => {
+      lastList = { at: Date.now(), listing };
+      return listing;
     })
     .finally(() => {
       inflight = null;
     });
   return inflight;
+}
+
+/** The transcript list of the shared walk (`sharedWorkflowListing` without the workflow extras). */
+export async function sharedFileList(maxAgeMs: number): Promise<ScannedFile[]> {
+  return (await sharedWorkflowListing(maxAgeMs)).files;
 }
 
 /** Every scanned jsonl file with its stat metadata, sorted per root; joins a pass already running but never reuses a finished one. */

@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FULL_STAT_MS, HOT_MS, needsStat, shouldDescend } from './file-list.ts';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FULL_STAT_MS, HOT_MS, needsStat, sharedFileList, sharedWorkflowListing, shouldDescend, workflowKind } from './file-list.ts';
 
 const NOW = Date.UTC(2026, 11, 7, 12, 0, 0);
 
@@ -37,4 +40,61 @@ test('cowork: below a .claude dir only projects is entered, except under .claude
 test('code and codex walks are never pruned', () => {
   assert.equal(shouldDescend('/h/.claude', 'backups', 'code'), true);
   assert.equal(shouldDescend('/h/.codex/sessions/.claude', 'backups', 'codex'), true);
+});
+
+test('workflowKind matches only journals and run dirs at their exact depth', () => {
+  assert.equal(workflowKind(['p', 's', 'workflows'], 'wf_1.json', false), 'journal');
+  assert.equal(workflowKind(['p', 's', 'workflows'], 'notes.json', false), null);
+  assert.equal(workflowKind(['p', 's', 'workflows'], 'wf_1.js', false), null);
+  assert.equal(workflowKind(['p', 's', 'x', 'workflows'], 'wf_1.json', false), null);
+  assert.equal(workflowKind(['p', 's', 'subagents', 'workflows'], 'wf_1.json', false), null, 'not a final journal');
+  assert.equal(workflowKind(['p', 's', 'subagents', 'workflows'], 'wf_1', true), 'runDir');
+  assert.equal(workflowKind(['p', 's', 'subagents', 'workflows'], 'other', true), null);
+  assert.equal(workflowKind(['p', 's', 'workflows'], 'wf_1', true), null);
+});
+
+test('the listing collects workflow journals and run dirs for the code root only, and keeps them out of the transcript list', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'dash-file-list-'));
+  const saved = { c: process.env.CLAUDE_DIR, w: process.env.COWORK_DIR, x: process.env.CODEX_DIR };
+  try {
+    process.env.CLAUDE_DIR = join(tmp, 'claude');
+    process.env.COWORK_DIR = join(tmp, 'cowork');
+    process.env.CODEX_DIR = join(tmp, 'codex');
+    const put = (p: string, body = '{}') => {
+      mkdirSync(join(p, '..'), { recursive: true });
+      writeFileSync(p, body);
+    };
+    const sess = join(tmp, 'claude', 'projects', 'C--demo', 'sess1');
+    put(join(sess, 'workflows', 'wf_1.json'));
+    put(join(sess, 'workflows', 'notes.json'));
+    put(join(sess, 'workflows', 'scripts', 'a-wf_1.js'));
+    put(join(sess, 'x', 'workflows', 'wf_9.json'));
+    put(join(sess, 'subagents', 'workflows', 'wf_1', 'journal.jsonl'));
+    put(join(sess, 'subagents', 'workflows', 'wf_1', 'agent-a1.jsonl'));
+    put(join(sess, 'subagents', 'workflows', 'other', 'agent-a2.jsonl'));
+    put(join(sess, '..', 'sess1.jsonl'));
+    const cw = join(tmp, 'cowork', 'acct', 'prof', 'local_1', '.claude', 'projects', 'C--demo', 'sess2');
+    put(join(cw, 'workflows', 'wf_c.json'));
+    put(join(cw, 'subagents', 'workflows', 'wf_c', 'agent-c1.jsonl'));
+
+    const listing = await sharedWorkflowListing(0);
+    assert.deepEqual(listing.journals.map((j) => j.path), [join(sess, 'workflows', 'wf_1.json')]);
+    assert.ok(listing.journals[0].size > 0 && listing.journals[0].mtimeMs > 0);
+    assert.deepEqual(listing.runDirs, [join(sess, 'subagents', 'workflows', 'wf_1')]);
+    const names = listing.files.map((f) => f.path.slice(tmp.length + 1).replace(/\\/g, '/'));
+    assert.deepEqual(names, [
+      'claude/projects/C--demo/sess1.jsonl',
+      'claude/projects/C--demo/sess1/subagents/workflows/other/agent-a2.jsonl',
+      'claude/projects/C--demo/sess1/subagents/workflows/wf_1/agent-a1.jsonl',
+      'claude/projects/C--demo/sess1/subagents/workflows/wf_1/journal.jsonl',
+      'cowork/acct/prof/local_1/.claude/projects/C--demo/sess2/subagents/workflows/wf_c/agent-c1.jsonl',
+    ]);
+    assert.deepEqual((await sharedFileList(60_000)).map((f) => f.path), listing.files.map((f) => f.path));
+  } finally {
+    for (const [k, v] of [['CLAUDE_DIR', saved.c], ['COWORK_DIR', saved.w], ['CODEX_DIR', saved.x]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
