@@ -944,7 +944,7 @@ export interface LatencyStats {
   activeMs: number;
 }
 
-function latencyStats(durations: number[], ttfts: number[]): LatencyStats {
+function latencyStats(durations: number[], ttfts: number[], extraActiveMs = 0): LatencyStats {
   const d = [...durations].sort((a, b) => a - b);
   const t = [...ttfts].sort((a, b) => a - b);
   return {
@@ -953,7 +953,7 @@ function latencyStats(durations: number[], ttfts: number[]): LatencyStats {
     p90Ms: percentile(d, 0.9),
     medianTtftMs: percentile(t, 0.5),
     p90TtftMs: percentile(t, 0.9),
-    activeMs: d.reduce((s, x) => s + x, 0),
+    activeMs: d.reduce((s, x) => s + x, extraActiveMs),
   };
 }
 
@@ -997,11 +997,17 @@ export function buildTurnLatency(d: InsightsData, days: number, now = Date.now()
   };
   const histogram = LATENCY_BUCKETS.map((b) => ({ label: b.label, upToMs: b.upToMs, claude: 0, codex: 0, total: 0 }));
   const kept: TurnRow[] = [];
+  // Turns another agent started count as active time and in `origins`, but not in the turn-time stats: those describe prompts, and agent replies are far shorter.
+  const peerMs: Record<InsightPlatform, number> = { claude: 0, codex: 0 };
 
   for (const r of d.turns) {
     if (r.ts < from || !(r.durationMs >= 0)) continue;
     kept.push(r);
     const p = platformOf(r.source);
+    if (r.origin === 'peer') {
+      peerMs[p] += r.durationMs;
+      continue;
+    }
     all.dur.push(r.durationMs);
     per[p].dur.push(r.durationMs);
     if (r.ttftMs !== null && r.ttftMs >= 0) {
@@ -1019,12 +1025,12 @@ export function buildTurnLatency(d: InsightsData, days: number, now = Date.now()
   });
 
   return {
-    ...latencyStats(all.dur, all.ttft),
+    ...latencyStats(all.dur, all.ttft, peerMs.claude + peerMs.codex),
     ...extras(null),
     histogram,
     byPlatform: {
-      claude: per.claude.dur.length ? { ...latencyStats(per.claude.dur, per.claude.ttft), ...extras('claude') } : null,
-      codex: per.codex.dur.length ? { ...latencyStats(per.codex.dur, per.codex.ttft), ...extras('codex') } : null,
+      claude: per.claude.dur.length ? { ...latencyStats(per.claude.dur, per.claude.ttft, peerMs.claude), ...extras('claude') } : null,
+      codex: per.codex.dur.length ? { ...latencyStats(per.codex.dur, per.codex.ttft, peerMs.codex), ...extras('codex') } : null,
     },
   };
 }

@@ -283,6 +283,7 @@ function summarize(rows: SessionRow[], turnsBySession: Map<string, number[]>): S
 export function buildSessionSummary(rows: SessionRow[], turns: TurnRow[]): SessionSummary {
   const turnsBySession = new Map<string, number[]>();
   for (const t of turns) {
+    if (t.origin === 'peer') continue; // the median describes prompts, not replies to another agent
     let list = turnsBySession.get(t.sessionId);
     if (!list) { list = []; turnsBySession.set(t.sessionId, list); }
     list.push(t.durationMs);

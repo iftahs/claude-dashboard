@@ -1,6 +1,6 @@
 /**
  * subagents-live.ts
- * getLiveSubagents() with 3s TTL cache — the Claude Code feed of the Agents tab;
+ * getLiveSubagents() (3s TTL, last result served while one refresh runs) — the Claude Code feed of the Agents tab;
  * codex-agents-live.ts shares its LiveSubagentsData shape and state machine (mainAgentState).
  *
  * Detects running subagents by:
@@ -937,7 +937,7 @@ async function computeLive(now: number, listMaxAgeMs: number): Promise<LiveSubag
 }
 
 // ---------------------------------------------------------------------------
-// 3s TTL cache + single-flight (the Agents tab polls fast and StrictMode doubles mounts)
+// 3s TTL, stale-while-revalidate (the Agents tab polls fast and StrictMode doubles mounts)
 // ---------------------------------------------------------------------------
 
 const LIVE_TTL_MS = 3_000;

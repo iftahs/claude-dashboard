@@ -247,3 +247,22 @@ test('session rows and usage expose the CLI totals and name advisors', async () 
   assert.deepEqual(usage.contributors.filter((c) => c.kind === 'advisor').map((c) => c.name).sort(), ['claude-fable-5-1', 'claude-fable-5-2']);
   assert.equal(usage.cacheHitRate, 100 / (10 + 100 + 0));
 });
+
+test('turns another agent started stay out of the turn-time stats but count as active time and in origins', () => {
+  const now = Date.UTC(2026, 11, 7);
+  const turn = (i: number, durationMs: number, origin?: 'human' | 'peer') => ({
+    key: `t${i}`, ts: now - 3_600_000 + i, sessionId: 's1', source: 'code' as const, durationMs, ttftMs: 1000,
+    ...(origin ? { origin } : {}),
+  });
+  const d = {
+    toolCalls: [], toolResults: new Map(), taskSpawns: [], sessionsMeta: new Map(), searchCorpus: new Map(),
+    limitHits: [], rateLimitSnaps: [], lineChanges: [], prLinks: [], thinking: [],
+    turns: [turn(1, 60_000, 'human'), turn(2, 80_000), turn(3, 5_000, 'peer'), turn(4, 7_000, 'peer')],
+  } as unknown as Parameters<typeof buildTurnLatency>[0];
+  const out = buildTurnLatency(d, 7, now);
+  assert.equal(out.turns, 2);
+  assert.equal(out.medianMs, 70_000);
+  assert.equal(out.activeMs, 152_000);
+  assert.equal(out.origins.find((o) => o.key === 'peer')?.turns, 2);
+  assert.equal(out.histogram.reduce((s, h) => s + h.total, 0), 2);
+});
