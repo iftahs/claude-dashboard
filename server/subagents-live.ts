@@ -10,9 +10,9 @@
  *   (d) Workflow agents (no spawn record) attach to their session by path, labelled from .meta.json
  */
 
-import { open, readdir, readFile, stat } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { claudeDir } from './scan.ts';
+import { sharedFileList } from './file-list.ts';
 import { isRejectedToolResult, limitHitOf, runPool, userTurnRole } from './scan-pass.ts';
 
 /** 'finished': done, or a main idle (see yourTurn); 'running': actively working; 'waiting': INFERRED (no explicit marker) from an unresolved tool_use, a rejected result, or an API-error/usage-limit turn end — biased toward 'running' when uncertain. */
@@ -148,10 +148,6 @@ export function tallyCounts(
 // Helpers
 // ---------------------------------------------------------------------------
 
-function projectsDir(): string {
-  return join(claudeDir(), 'projects');
-}
-
 function num(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : 0;
 }
@@ -162,38 +158,15 @@ interface FileStat {
   size: number;
 }
 
-const STAT_CONCURRENCY = 16;
 const READ_CONCURRENCY = 8;
 const READ_CHUNK = 1024 * 1024;
 
-async function walkJsonl(dir: string): Promise<string[]> {
-  let dirents;
-  try {
-    dirents = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const parts = await Promise.all(
-    dirents.map(async (d) => {
-      const full = join(dir, d.name);
-      if (d.isDirectory()) return walkJsonl(full);
-      return d.isFile() && d.name.endsWith('.jsonl') ? [full] : [];
-    }),
-  );
-  return parts.flat();
-}
-
-/** Every .jsonl under `dir` in directory-walk order, stat'ed through a bounded pool. */
-async function listJsonl(dir: string): Promise<FileStat[]> {
-  const out: FileStat[] = (await walkJsonl(dir)).map((path) => ({ path, mtime: 0, size: -1 }));
-  await runPool(out, STAT_CONCURRENCY, async (f) => {
-    try {
-      const s = await stat(f.path);
-      f.mtime = s.mtimeMs;
-      f.size = s.size;
-    } catch { /* vanished — dropped below */ }
-  });
-  return out.filter((f) => f.size >= 0);
+/** Claude Code transcripts from the shared listing (see file-list.ts), no older than `maxAgeMs`. */
+async function listJsonl(maxAgeMs: number): Promise<FileStat[]> {
+  const files = await sharedFileList(maxAgeMs);
+  const out: FileStat[] = [];
+  for (const f of files) if (f.source === 'code') out.push({ path: f.path, mtime: f.mtimeMs, size: f.size });
+  return out;
 }
 
 interface LineParser<R> {
@@ -705,18 +678,18 @@ const sidechainCache = new Map<string, TailEntry<SidechainParse>>();
 let computeQueue: Promise<unknown> = Promise.resolve();
 
 /** Exported with an injectable clock for the unit tests. Runs one at a time, since the caches are fed incrementally. */
-export function computeLiveSubagents(now: number = Date.now()): Promise<LiveSubagentsData> {
-  const run = computeQueue.then(() => computeLive(now));
+export function computeLiveSubagents(now: number = Date.now(), listMaxAgeMs = 0): Promise<LiveSubagentsData> {
+  const run = computeQueue.then(() => computeLive(now, listMaxAgeMs));
   computeQueue = run.catch(() => undefined);
   return run;
 }
 
-async function computeLive(now: number): Promise<LiveSubagentsData> {
+async function computeLive(now: number, listMaxAgeMs: number): Promise<LiveSubagentsData> {
   const THIRTY_MIN = 30 * 60_000;
   const COMPLETED_WINDOW = 30 * 60_000; // recently-finished subagents linger ~30 min (mirrors the CLI Background-tasks "Finished" list)
   const BG_COMPLETED_WINDOW = 60 * 60_000; // outer cap for spawn age + sidechain enrichment
 
-  const allFiles = await listJsonl(projectsDir());
+  const allFiles = await listJsonl(listMaxAgeMs);
   const fileByPath = new Map(allFiles.map((f) => [f.path, f]));
 
   // Long-running sessions easily pass 5MB; parsing stays cheap, so cap generously.
@@ -975,7 +948,7 @@ let inflight: Promise<LiveSubagentsData> | null = null;
 export async function getLiveSubagents(): Promise<LiveSubagentsData> {
   if (cachedLive && Date.now() - cachedLiveAt < LIVE_TTL_MS) return cachedLive;
   if (inflight) return inflight;
-  inflight = computeLiveSubagents()
+  inflight = computeLiveSubagents(Date.now(), LIVE_TTL_MS)
     .then((data) => {
       cachedLive = data;
       cachedLiveAt = Date.now();

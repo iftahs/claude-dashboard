@@ -23,9 +23,8 @@
  * the row types and a few helpers from here (a benign import cycle: every binding
  * is only touched inside a function, after both modules have evaluated).
  */
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
-import { keepScanFile, scanRoots, type UsageSource } from './scan.ts';
+import { readFile } from 'node:fs/promises';
+import type { UsageSource } from './scan.ts';
 import { parseCodexFileRows } from './scan-pass-codex.ts';
 
 /** Measured optimum on an NVMe SSD: 1→4.28s, 8→3.11s, 16→3.27s, 24→3.74s. */
@@ -242,52 +241,7 @@ export interface ScannedFile {
   size: number;
 }
 
-// ---------------------------------------------------------------------------
-// Walk — parallel per-directory. Measured at 0.06s for 2,608 files, so this has
-// never been the bottleneck; it is parallel only because it costs nothing.
-// ---------------------------------------------------------------------------
-
-async function walk(dir: string, source: UsageSource, acc: string[]): Promise<void> {
-  let dirents;
-  try {
-    dirents = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  await Promise.all(
-    dirents.map(async (d) => {
-      const full = join(dir, d.name);
-      if (d.isDirectory()) await walk(full, source, acc);
-      else if (d.isFile() && d.name.endsWith('.jsonl') && keepScanFile(full, source)) acc.push(full);
-    })
-  );
-}
-
-/** Every scanned jsonl file with its stat metadata, sorted for deterministic merge order. */
-export async function listScannedFiles(): Promise<ScannedFile[]> {
-  const out: ScannedFile[] = [];
-  for (const root of scanRoots()) {
-    const paths: string[] = [];
-    await walk(root.dir, root.source, paths);
-    // Sort within a root so merge order (which decides "first file wins" fields
-    // like projectPath and firstPrompt) is stable across runs and machines.
-    paths.sort();
-    for (const p of paths) out.push({ path: p, source: root.source, mtimeMs: 0, size: 0 });
-  }
-  await runPool(out, 32, async (f) => {
-    try {
-      const s = await stat(f.path);
-      f.mtimeMs = s.mtimeMs;
-      f.size = s.size;
-    } catch {
-      f.mtimeMs = -1;
-      f.size = -1;
-    }
-  });
-  return out.filter((f) => f.size >= 0);
-}
-
-/** Bounded-concurrency map. Shared by the walk, the stat sweep and the parse pass. */
+/** Bounded-concurrency map. Shared by the file listing and the parse pass. */
 export async function runPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
