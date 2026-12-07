@@ -1,11 +1,11 @@
 import { readdir, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { keepScanFile, scanRoots, type UsageSource } from './scan.ts';
 import { runPool, type ScannedFile } from './scan-pass.ts';
 
 /** A file whose last known mtime is this recent is re-stat'ed on every pass. */
 export const HOT_MS = 6 * 3_600_000;
-/** Cold files reuse their remembered stat for at most this long. */
+/** Cold files reuse their remembered stat, and cold directories their remembered entries, for at most this long. */
 export const FULL_STAT_MS = 60_000;
 
 const STAT_CONCURRENCY = 32;
@@ -55,25 +55,66 @@ export function workflowKind(rel: string[], name: string, isDir: boolean): 'jour
   return rel.length === 3 && rel[2] === 'workflows' && /^wf_.+\.json$/.test(name) ? 'journal' : null;
 }
 
-// Cheap on the host (~0.06 s for 2,608 files) but ~1 ms per file op through the Docker bind mount, where it dominates.
-async function walk(dir: string, source: UsageSource, acc: WalkAcc, rel: string[]): Promise<void> {
-  let dirents;
-  try {
-    dirents = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
+interface DirEntries {
+  subdirs: string[];
+  jsonl: string[];
+  journals: string[];
+  runDirs: string[];
+}
+
+/** A directory is read again when it is a scan root, unseen, or holds a recently modified file somewhere below it; otherwise its remembered entries stand until the next full pass. */
+export function needsReaddir(dir: string, isRoot: boolean, cached: boolean, hot: ReadonlySet<string>, fullPass: boolean): boolean {
+  return fullPass || isRoot || !cached || hot.has(dir);
+}
+
+/** Every directory from each hot file up to (and excluding) its scan root. */
+export function hotDirsOf(files: Iterable<{ path: string; mtimeMs: number }>, roots: ReadonlySet<string>, now: number): Set<string> {
+  const out = new Set<string>();
+  for (const f of files) {
+    if (now - f.mtimeMs >= HOT_MS) continue;
+    for (let d = dirname(f.path); !roots.has(d) && !out.has(d); ) {
+      out.add(d);
+      const up = dirname(d);
+      if (up === d) break;
+      d = up;
+    }
   }
-  await Promise.all(
-    dirents.map(async (d) => {
+  return out;
+}
+
+let dirCache = new Map<string, DirEntries>();
+let hotDirs = new Set<string>();
+
+// Cheap on the host (~0.06 s for 2,608 files) but 1-2 ms per file op through the Docker bind mount, where a full walk alone is seconds.
+async function walk(
+  dir: string, source: UsageSource, acc: WalkAcc, rel: string[], fullPass: boolean, next: Map<string, DirEntries>, isRoot = false,
+): Promise<void> {
+  let entries = dirCache.get(dir);
+  if (needsReaddir(dir, isRoot, entries !== undefined, hotDirs, fullPass)) {
+    let dirents;
+    try {
+      dirents = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries = { subdirs: [], jsonl: [], journals: [], runDirs: [] };
+    for (const d of dirents) {
       const full = join(dir, d.name);
       const isDir = d.isDirectory();
       const kind = source === 'code' ? workflowKind(rel, d.name, isDir) : null;
       if (isDir) {
-        if (kind === 'runDir') acc.runDirs.push(full);
-        if (shouldDescend(dir, d.name, source)) await walk(full, source, acc, source === 'code' ? [...rel, d.name] : rel);
-      } else if (kind === 'journal' && d.isFile()) acc.journals.push(full);
-      else if (d.isFile() && d.name.endsWith('.jsonl') && keepScanFile(full, source)) acc.jsonl.push(full);
-    })
+        if (kind === 'runDir') entries.runDirs.push(full);
+        if (shouldDescend(dir, d.name, source)) entries.subdirs.push(d.name);
+      } else if (kind === 'journal' && d.isFile()) entries.journals.push(full);
+      else if (d.isFile() && d.name.endsWith('.jsonl') && keepScanFile(full, source)) entries.jsonl.push(full);
+    }
+  }
+  next.set(dir, entries!);
+  acc.jsonl.push(...entries!.jsonl);
+  acc.journals.push(...entries!.journals);
+  acc.runDirs.push(...entries!.runDirs);
+  await Promise.all(
+    entries!.subdirs.map((name) => walk(join(dir, name), source, acc, source === 'code' ? [...rel, name] : rel, fullPass, next))
   );
 }
 
@@ -118,9 +159,11 @@ async function listPass(): Promise<WorkflowListing> {
   const out: ScannedFile[] = [];
   const journalOut: WorkflowJournalFile[] = [];
   const runDirs: string[] = [];
-  for (const root of scanRoots()) {
+  const roots = scanRoots();
+  const nextDirs = new Map<string, DirEntries>();
+  for (const root of roots) {
     const acc: WalkAcc = { jsonl: [], journals: [], runDirs: [] };
-    await walk(root.dir, root.source, acc, []);
+    await walk(root.dir, root.source, acc, [], fullSweep, nextDirs, true);
     // Sort within a root so merge order (which decides "first file wins" fields) is stable across runs and machines.
     acc.jsonl.sort();
     for (const p of acc.jsonl) out.push({ path: p, source: root.source, mtimeMs: 0, size: 0 });
@@ -131,6 +174,8 @@ async function listPass(): Promise<WorkflowListing> {
   const journals = await statTiered(journalOut, (j) => j.path, knownJournals, now, fullSweep);
   known = new Map(files.map((f) => [f.path, { mtimeMs: f.mtimeMs, size: f.size }]));
   knownJournals = new Map(journals.map((j) => [j.path, { mtimeMs: j.mtimeMs, size: j.size }]));
+  dirCache = nextDirs;
+  hotDirs = hotDirsOf([...files, ...journals], new Set(roots.map((r) => r.dir)), now);
   if (fullSweep) lastFullStat = now;
   return { files, journals, runDirs };
 }
@@ -152,6 +197,11 @@ export function sharedWorkflowListing(maxAgeMs: number): Promise<WorkflowListing
 /** The transcript list of the shared walk (`sharedWorkflowListing` without the workflow extras). */
 export async function sharedFileList(maxAgeMs: number): Promise<ScannedFile[]> {
   return (await sharedWorkflowListing(maxAgeMs)).files;
+}
+
+/** Makes the next pass read every directory and stat every file (an explicit invalidation must not wait out the cold-entry window). */
+export function forceFullListing(): void {
+  lastFullStat = 0;
 }
 
 /** Every scanned jsonl file with its stat metadata, sorted per root; joins a pass already running but never reuses a finished one. */

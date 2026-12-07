@@ -16,7 +16,7 @@
  */
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { listScannedFiles } from './file-list.ts';
+import { forceFullListing, listScannedFiles } from './file-list.ts';
 import { parseFiles, type FileRows, type ScannedFile } from './scan-pass.ts';
 import { mergeRows, reduceArchive, type ReducedArchive } from './merge.ts';
 import { readSessionMetas, scanRoots, type ScanRoot, type UsageEvent, type UsageSource } from './scan.ts';
@@ -560,6 +560,7 @@ export async function primeData(): Promise<void> {
 /** Make the next getEvents/getInsights wait for a scan that starts after this call. */
 export function invalidateData(): void {
   invalidGen++;
+  forceFullListing();
 }
 
 export interface ArchiveSummary {

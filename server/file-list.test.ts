@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FULL_STAT_MS, HOT_MS, needsStat, sharedFileList, sharedWorkflowListing, shouldDescend, workflowKind } from './file-list.ts';
+import {
+  FULL_STAT_MS, HOT_MS, hotDirsOf, needsReaddir, needsStat, sharedFileList, sharedWorkflowListing, shouldDescend, workflowKind,
+} from './file-list.ts';
 
 const NOW = Date.UTC(2026, 11, 7, 12, 0, 0);
 
@@ -97,4 +99,31 @@ test('the listing collects workflow journals and run dirs for the code root only
     }
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('needsReaddir: roots, unseen and hot directories are read; cold cached ones wait for the full pass', () => {
+  const hot = new Set(['/p/a']);
+  assert.equal(needsReaddir('/p', true, true, hot, false), true, 'scan root');
+  assert.equal(needsReaddir('/p/new', false, false, hot, false), true, 'never listed');
+  assert.equal(needsReaddir('/p/a', false, true, hot, false), true, 'holds a hot file');
+  assert.equal(needsReaddir('/p/cold', false, true, hot, false), false, 'cold and cached');
+  assert.equal(needsReaddir('/p/cold', false, true, hot, true), true, 'full pass');
+});
+
+test('hotDirsOf: every ancestor of a hot file below its root, nothing for cold files', () => {
+  const now = 10 * HOT_MS;
+  const sep = join('a', 'b').slice(1, -1);
+  const root = ['', 'data', 'projects'].join(sep);
+  const hotFile = [root, 'proj', 'sess', 'subagents', 'agent-1.jsonl'].join(sep);
+  const coldFile = [root, 'old', 'x.jsonl'].join(sep);
+  const dirs = hotDirsOf(
+    [{ path: hotFile, mtimeMs: now - 1000 }, { path: coldFile, mtimeMs: now - HOT_MS - 1 }],
+    new Set([root]),
+    now,
+  );
+  assert.deepEqual([...dirs].sort(), [
+    [root, 'proj'].join(sep),
+    [root, 'proj', 'sess'].join(sep),
+    [root, 'proj', 'sess', 'subagents'].join(sep),
+  ].sort());
 });

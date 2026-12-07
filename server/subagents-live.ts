@@ -13,6 +13,7 @@
 import { open, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { sharedFileList } from './file-list.ts';
+import { swrCache } from './swr-cache.ts';
 import { isRejectedToolResult, limitHitOf, runPool, userTurnRole } from './scan-pass.ts';
 
 /** 'finished': done, or a main idle (see yourTurn); 'running': actively working; 'waiting': INFERRED (no explicit marker) from an unresolved tool_use, a rejected result, or an API-error/usage-limit turn end — biased toward 'running' when uncertain. */
@@ -940,22 +941,12 @@ async function computeLive(now: number, listMaxAgeMs: number): Promise<LiveSubag
 // ---------------------------------------------------------------------------
 
 const LIVE_TTL_MS = 3_000;
+// Long enough to outlast a slow listing pass, so an open tab never waits on the walk.
+const LIVE_MAX_STALE_MS = 60_000;
 
-let cachedLive: LiveSubagentsData | null = null;
-let cachedLiveAt = 0;
-let inflight: Promise<LiveSubagentsData> | null = null;
-
-export async function getLiveSubagents(): Promise<LiveSubagentsData> {
-  if (cachedLive && Date.now() - cachedLiveAt < LIVE_TTL_MS) return cachedLive;
-  if (inflight) return inflight;
-  inflight = computeLiveSubagents(Date.now(), LIVE_TTL_MS)
-    .then((data) => {
-      cachedLive = data;
-      cachedLiveAt = Date.now();
-      return data;
-    })
-    .finally(() => {
-      inflight = null;
-    });
-  return inflight;
-}
+export const getLiveSubagents = swrCache({
+  ttlMs: LIVE_TTL_MS,
+  maxStaleMs: LIVE_MAX_STALE_MS,
+  build: () => computeLiveSubagents(Date.now(), LIVE_TTL_MS),
+  onError: (e) => console.error('[agents] refresh failed:', e),
+});
